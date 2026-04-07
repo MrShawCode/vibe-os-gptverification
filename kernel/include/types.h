@@ -9,5 +9,6 @@ typedef unsigned short uint16_t;
 typedef unsigned char uint8_t;
 typedef unsigned long size_t;
 typedef long ssize_t;
+typedef unsigned long uintptr_t;
 
 #endif

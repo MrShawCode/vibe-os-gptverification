@@ -19,6 +19,22 @@ int strcmp(const char *lhs, const char *rhs) {
   return (unsigned char)*lhs - (unsigned char)*rhs;
 }
 
+int strncmp(const char *lhs, const char *rhs, size_t len) {
+  size_t i;
+
+  for (i = 0; i < len; ++i) {
+    unsigned char a = (unsigned char)lhs[i];
+    unsigned char b = (unsigned char)rhs[i];
+    if (a != b) {
+      return a - b;
+    }
+    if (a == '\0') {
+      return 0;
+    }
+  }
+  return 0;
+}
+
 void *memset(void *dst, int value, size_t len) {
   size_t i;
   unsigned char *ptr = (unsigned char *)dst;
