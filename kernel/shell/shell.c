@@ -10,6 +10,7 @@
 #include "shell.h"
 #include "string.h"
 #include "trap.h"
+#include "uapp.h"
 
 #define SHELL_INPUT_CAPACITY 128
 
@@ -36,6 +37,7 @@ static void cmd_simplememtest(struct shell_context *ctx);
 static void cmd_paging(struct shell_context *ctx);
 static void cmd_heaptest(struct shell_context *ctx);
 static void cmd_psmodel(struct shell_context *ctx);
+static void cmd_uappinfo(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -50,6 +52,7 @@ static const struct shell_command g_commands[] = {
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
     {"psmodel", "show the first-version process model summary", cmd_psmodel},
+    {"uappinfo", "show the embedded hello-world user ELF summary", cmd_uappinfo},
 };
 
 static void shell_prompt(void) {
@@ -131,6 +134,11 @@ static void cmd_heaptest(struct shell_context *ctx) {
 static void cmd_psmodel(struct shell_context *ctx) {
   (void)ctx;
   proc_print_model();
+}
+
+static void cmd_uappinfo(struct shell_context *ctx) {
+  (void)ctx;
+  uapp_print_info();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

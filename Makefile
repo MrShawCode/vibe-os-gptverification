@@ -2,11 +2,15 @@ PROJECT := MyVibeOS
 BUILD_DIR := build
 ELF := $(BUILD_DIR)/$(PROJECT).elf
 MAP := $(BUILD_DIR)/$(PROJECT).map
+USER_BUILD_DIR := $(BUILD_DIR)/user
+USER_ELF := $(USER_BUILD_DIR)/hello.elf
+USER_EMBED_OBJ := $(USER_BUILD_DIR)/hello_embed.o
 
 CROSS ?= riscv64-linux-gnu-
 CC := $(CROSS)gcc
 LD := $(CC)
 OBJDUMP := $(CROSS)objdump
+OBJCOPY := $(CROSS)objcopy
 
 QEMU ?= qemu-system-riscv64
 
@@ -14,6 +18,10 @@ CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
 	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
 	-nostdlib -nostartfiles -Ikernel/include
 LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
+USER_CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
+	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
+	-nostdlib -nostartfiles -Iuser/lib
+USER_LDFLAGS := -nostdlib -nostartfiles -static -Wl,--build-id=none -T user/linker.ld
 
 C_SRCS := \
 	kernel/main.c \
@@ -32,14 +40,26 @@ C_SRCS := \
 	kernel/mm/paging.c \
 	kernel/proc/proc.c \
 	kernel/shell/shell.c \
+	kernel/uapp/uapp.c \
 	kernel/utils/string.c
 
 ASM_SRCS := \
 	kernel/boot/start.S \
 	kernel/boot/trap_entry.S
 
+USER_C_SRCS := \
+	user/apps/hello.c \
+	user/lib/syscall.c \
+	user/lib/printf.c
+
+USER_ASM_SRCS := \
+	user/lib/start.S
+
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
-	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS))
+	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
+	$(USER_EMBED_OBJ)
+USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
+	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
 
 QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
 
@@ -47,8 +67,16 @@ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF
 
 all: $(ELF)
 
-$(ELF): $(OBJS) linker.ld | $(BUILD_DIR)
-	$(LD) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
+$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
+	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
+
+$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
+	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
+
+$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
+	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
+		--rename-section .data=.data.uapp,alloc,load,data,contents \
+		$< $@
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -58,8 +86,19 @@ $(BUILD_DIR)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(USER_BUILD_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_BUILD_DIR)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
+
+$(USER_BUILD_DIR):
+	@mkdir -p $(USER_BUILD_DIR)
 
 run: $(ELF)
 	$(QEMU) $(QEMUFLAGS)
