@@ -1,5 +1,6 @@
 #include "csr.h"
 #include "debug.h"
+#include "error.h"
 #include "log.h"
 #include "mm.h"
 #include "paging.h"
@@ -64,7 +65,6 @@ static pte_t *pte_next_table(pte_t *table, uint64_t va, int level, int create) {
   if ((entry & PTE_V) != 0) {
     return (pte_t *)(uintptr_t)(((entry >> 10) << PAGE_SHIFT));
   }
-
   if (!create) {
     return 0;
   }
@@ -77,23 +77,34 @@ static pte_t *pte_next_table(pte_t *table, uint64_t va, int level, int create) {
   }
 }
 
-static void paging_map_page(uint64_t va, uint64_t pa, uint64_t flags) {
+static int paging_install_leaf(uint64_t va, uint64_t pa, uint64_t flags) {
   pte_t *l2 = g_root_pt;
   pte_t *l1 = pte_next_table(l2, va, 2, 1);
   pte_t *l0 = pte_next_table(l1, va, 1, 1);
   uint64_t index = (va >> PAGE_SHIFT) & VPN_MASK;
 
-  MYV_ASSERT(l0 != 0);
+  if (l1 == 0 || l0 == 0) {
+    return MYV_ESTATE;
+  }
+  if ((l0[index] & PTE_V) != 0) {
+    return MYV_EEXIST;
+  }
+
   l0[index] = pte_make_leaf(pa, flags);
   ++g_paging_info.mapped_pages;
+  return MYV_EOK;
 }
 
-static void paging_map_identity_range(uint64_t start, uint64_t end, uint64_t flags) {
+static int paging_map_identity_range(uint64_t start, uint64_t end, uint64_t flags) {
   uint64_t va;
 
   for (va = align_down(start, PAGE_SIZE); va < align_up(end, PAGE_SIZE); va += PAGE_SIZE) {
-    paging_map_page(va, va, flags);
+    int rc = paging_install_leaf(va, va, flags);
+    if (rc != MYV_EOK && rc != MYV_EEXIST) {
+      return rc;
+    }
   }
+  return MYV_EOK;
 }
 
 void paging_init(void) {
@@ -117,23 +128,29 @@ void paging_init(void) {
   g_paging_info.satp_value = 0;
 
   for (i = 0; i < sizeof(g_mmio_ranges) / sizeof(g_mmio_ranges[0]); ++i) {
-    paging_map_identity_range(g_mmio_ranges[i].start, g_mmio_ranges[i].end, PTE_R | PTE_W);
+    MYV_ASSERT(paging_map_identity_range(g_mmio_ranges[i].start,
+                                         g_mmio_ranges[i].end,
+                                         PAGING_PAGE_READ | PAGING_PAGE_WRITE) == MYV_EOK);
   }
-  paging_map_identity_range((uint64_t)(uintptr_t)&__text_start,
-                            (uint64_t)(uintptr_t)&__text_end,
-                            PTE_R | PTE_X);
-  paging_map_identity_range((uint64_t)(uintptr_t)&__rodata_start,
-                            (uint64_t)(uintptr_t)&__rodata_end,
-                            PTE_R);
-  paging_map_identity_range((uint64_t)(uintptr_t)&__data_start,
-                            (uint64_t)(uintptr_t)&__kernel_end,
-                            PTE_R | PTE_W);
-  paging_map_identity_range(ram->alloc_base, ram->alloc_end, PTE_R | PTE_W);
+  MYV_ASSERT(paging_map_identity_range((uint64_t)(uintptr_t)&__text_start,
+                                       (uint64_t)(uintptr_t)&__text_end,
+                                       PAGING_PAGE_READ | PAGING_PAGE_EXEC) == MYV_EOK);
+  MYV_ASSERT(paging_map_identity_range((uint64_t)(uintptr_t)&__rodata_start,
+                                       (uint64_t)(uintptr_t)&__rodata_end,
+                                       PAGING_PAGE_READ) == MYV_EOK);
+  MYV_ASSERT(paging_map_identity_range((uint64_t)(uintptr_t)&__data_start,
+                                       (uint64_t)(uintptr_t)&__kernel_end,
+                                       PAGING_PAGE_READ | PAGING_PAGE_WRITE) == MYV_EOK);
+  MYV_ASSERT(paging_map_identity_range(ram->alloc_base,
+                                       ram->alloc_end,
+                                       PAGING_PAGE_READ | PAGING_PAGE_WRITE) == MYV_EOK);
   if (ram->dtb_size != 0) {
-    paging_map_identity_range(ram->dtb_addr, ram->dtb_addr + ram->dtb_size, PTE_R);
+    MYV_ASSERT(paging_map_identity_range(ram->dtb_addr,
+                                         ram->dtb_addr + ram->dtb_size,
+                                         PAGING_PAGE_READ) == MYV_EOK);
   }
 
-  log_printf("paging init: root_pt=0x%lx mapped_pages=%lu strategy=identity-sv39\n",
+  log_printf("paging init: root_pt=0x%lx mapped_pages=%lu strategy=identity core + high-vaddr heap\n",
              g_paging_info.root_pt_pa, g_paging_info.mapped_pages);
 }
 
@@ -151,6 +168,25 @@ void paging_enable(void) {
              g_paging_info.enabled ? "yes" : "no");
 }
 
+int paging_map_kernel_page(uint64_t va, uint64_t pa, uint64_t flags) {
+  int rc;
+
+  if ((va & (PAGE_SIZE - 1)) != 0 || (pa & (PAGE_SIZE - 1)) != 0) {
+    return MYV_EINVAL;
+  }
+
+  rc = paging_install_leaf(va, pa, flags);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+
+  if (g_paging_info.enabled) {
+    csr_sfence_vma();
+    g_paging_info.satp_value = csr_read_satp();
+  }
+  return MYV_EOK;
+}
+
 void paging_print_status(void) {
   uint64_t satp = csr_read_satp();
   uint64_t mode = satp >> SATP_MODE_SHIFT;
@@ -159,13 +195,15 @@ void paging_print_status(void) {
   log_printf("  satp=0x%lx mode=%s\n", satp, mode == SATP_MODE_SV39 ? "Sv39" : "bare/other");
   log_printf("  enabled=%s translation=%s\n",
              mode == SATP_MODE_SV39 ? "yes" : "no",
-             "identity mapping for kernel RAM and selected MMIO windows");
+             "identity mapping for kernel core/MMIO plus dedicated high-vaddr heap region");
   log_printf("  root_pt_pa=0x%lx mapped_pages=%lu\n",
              g_paging_info.root_pt_pa, g_paging_info.mapped_pages);
   log_printf("  kernel layout: text RX [0x%lx,0x%lx) rodata R [0x%lx,0x%lx) data+bss RW [0x%lx,0x%lx)\n",
              (uint64_t)(uintptr_t)&__text_start, (uint64_t)(uintptr_t)&__text_end,
              (uint64_t)(uintptr_t)&__rodata_start, (uint64_t)(uintptr_t)&__rodata_end,
              (uint64_t)(uintptr_t)&__data_start, (uint64_t)(uintptr_t)&__kernel_end);
+  log_printf("  kernel heap reservation: [0x%lx,0x%lx) grow=page-mapped on demand\n",
+             (uint64_t)PAGING_KERNEL_HEAP_BASE, (uint64_t)PAGING_KERNEL_HEAP_END);
   log_printf("  mmio windows: timer-local [0x%lx,0x%lx) irq/virtio [0x%lx,0x%lx) uart/virtio [0x%lx,0x%lx)\n",
              g_mmio_ranges[0].start, g_mmio_ranges[0].end,
              g_mmio_ranges[1].start, g_mmio_ranges[1].end,

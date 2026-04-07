@@ -27,6 +27,7 @@ C_SRCS := \
 	kernel/hal/sbi.c \
 	kernel/hal/trap.c \
 	kernel/dev/platform_irq.c \
+	kernel/mm/heap.c \
 	kernel/mm/page_alloc.c \
 	kernel/mm/paging.c \
 	kernel/shell/shell.c \

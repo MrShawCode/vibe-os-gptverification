@@ -1,5 +1,6 @@
 #include "clock.h"
 #include "console.h"
+#include "heap.h"
 #include "irq.h"
 #include "log.h"
 #include "mm.h"
@@ -32,6 +33,7 @@ static void cmd_ticks(struct shell_context *ctx);
 static void cmd_raminfo(struct shell_context *ctx);
 static void cmd_simplememtest(struct shell_context *ctx);
 static void cmd_paging(struct shell_context *ctx);
+static void cmd_heaptest(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -44,6 +46,7 @@ static const struct shell_command g_commands[] = {
     {"raminfo", "show DTB-derived RAM bounds and page allocator region", cmd_raminfo},
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
+    {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
 };
 
 static void shell_prompt(void) {
@@ -115,6 +118,11 @@ static void cmd_simplememtest(struct shell_context *ctx) {
 static void cmd_paging(struct shell_context *ctx) {
   (void)ctx;
   paging_print_status();
+}
+
+static void cmd_heaptest(struct shell_context *ctx) {
+  (void)ctx;
+  heap_run_test();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {
