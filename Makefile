@@ -30,6 +30,7 @@ C_SRCS := \
 	kernel/mm/heap.c \
 	kernel/mm/page_alloc.c \
 	kernel/mm/paging.c \
+	kernel/proc/proc.c \
 	kernel/shell/shell.c \
 	kernel/utils/string.c
 
