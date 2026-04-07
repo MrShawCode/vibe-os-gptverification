@@ -1,0 +1,111 @@
+#include "console.h"
+#include "log.h"
+#include "sbi.h"
+#include "shell.h"
+#include "string.h"
+
+#define SHELL_INPUT_CAPACITY 128
+
+struct shell_context {
+  uint64_t hartid;
+  uint64_t fdt_addr;
+};
+
+struct shell_command {
+  const char *name;
+  const char *help;
+  void (*handler)(struct shell_context *ctx);
+};
+
+static void shell_prompt(void) {
+  console_write("MyVibeOS> ");
+}
+
+static void cmd_help(struct shell_context *ctx) {
+  (void)ctx;
+  console_write("help  - show available kernel shell commands\n");
+  console_write("dmesg - show buffered boot/runtime log output\n");
+  console_write("halt  - request shutdown through OpenSBI system reset\n");
+}
+
+static void cmd_dmesg(struct shell_context *ctx) {
+  (void)ctx;
+  console_write("---- kernel log begin ----\n");
+  console_write(log_buffer_data());
+  if (log_buffer_size() == 0) {
+    console_write("(log buffer is empty)\n");
+  } else if (log_buffer_data()[log_buffer_size() - 1] != '\n') {
+    console_write("\n");
+  }
+  console_write("---- kernel log end ----\n");
+}
+
+static void cmd_halt(struct shell_context *ctx) {
+  (void)ctx;
+  log_printf("halt requested: shutting down QEMU via OpenSBI\n");
+  sbi_shutdown();
+}
+
+static const struct shell_command g_commands[] = {
+    {"help", "show available kernel shell commands", cmd_help},
+    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
+    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
+};
+
+static void execute_command(struct shell_context *ctx, const char *line) {
+  size_t i;
+
+  if (line[0] == '\0') {
+    return;
+  }
+
+  for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
+    if (strcmp(line, g_commands[i].name) == 0) {
+      g_commands[i].handler(ctx);
+      return;
+    }
+  }
+
+  log_printf("unknown command: %s\n", line);
+}
+
+void shell_run(uint64_t hartid, uint64_t fdt_addr) {
+  struct shell_context ctx = {.hartid = hartid, .fdt_addr = fdt_addr};
+  char line[SHELL_INPUT_CAPACITY];
+  size_t len = 0;
+
+  log_printf("kernel shell ready: hartid=%lu fdt=0x%lx\n", ctx.hartid, ctx.fdt_addr);
+  log_printf("type 'help' to list commands\n");
+
+  shell_prompt();
+
+  for (;;) {
+    int ch = console_getc();
+
+    if (ch < 0) {
+      continue;
+    }
+
+    if (ch == '\r' || ch == '\n') {
+      console_write("\n");
+      line[len] = '\0';
+      execute_command(&ctx, line);
+      len = 0;
+      shell_prompt();
+      continue;
+    }
+
+    if ((ch == '\b' || ch == 127) && len > 0) {
+      --len;
+      console_write("\b \b");
+      continue;
+    }
+
+    if (ch >= 32 && ch <= 126) {
+      if (len + 1 < SHELL_INPUT_CAPACITY) {
+        line[len++] = (char)ch;
+        console_putc((char)ch);
+      }
+    }
+  }
+}

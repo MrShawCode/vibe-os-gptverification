@@ -1,0 +1,16 @@
+#include "boot.h"
+#include "console.h"
+#include "log.h"
+#include "shell.h"
+
+void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+  console_init();
+  log_init();
+
+  log_printf("MyVibeOS stage1 booting via OpenSBI console\n");
+  log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+  log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+  log_printf("\n");
+
+  shell_run(hartid, fdt_addr);
+}
