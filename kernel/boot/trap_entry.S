@@ -35,7 +35,8 @@
     .equ TF_STVAL,  280
     .equ TF_SIZE,   288
 
-    .section .text
+    .section .text.trap, "ax"
+    .balign 4
     .globl trap_entry
     .extern trap_dispatch
 

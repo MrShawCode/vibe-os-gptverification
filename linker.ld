@@ -8,6 +8,8 @@ SECTIONS
   .text : ALIGN(4K) {
     __text_start = .;
     KEEP(*(.text.entry))
+    . = ALIGN(4);
+    KEEP(*(.text.trap))
     *(.text .text.*)
     __text_end = .;
   }

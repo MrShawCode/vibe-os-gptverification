@@ -1,4 +1,6 @@
+#include "clock.h"
 #include "console.h"
+#include "irq.h"
 #include "log.h"
 #include "sbi.h"
 #include "shell.h"
@@ -23,6 +25,8 @@ static void cmd_dmesg(struct shell_context *ctx);
 static void cmd_halt(struct shell_context *ctx);
 static void cmd_trapinfo(struct shell_context *ctx);
 static void cmd_exptest(struct shell_context *ctx);
+static void cmd_irqstat(struct shell_context *ctx);
+static void cmd_ticks(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -30,6 +34,8 @@ static const struct shell_command g_commands[] = {
     {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
     {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
     {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
+    {"irqstat", "show registered IRQ lines and controller summary", cmd_irqstat},
+    {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
 };
 
 static void shell_prompt(void) {
@@ -76,6 +82,16 @@ static void cmd_exptest(struct shell_context *ctx) {
   } else {
     log_printf("exptest: no trap snapshot was recorded\n");
   }
+}
+
+static void cmd_irqstat(struct shell_context *ctx) {
+  (void)ctx;
+  irq_print_status();
+}
+
+static void cmd_ticks(struct shell_context *ctx) {
+  (void)ctx;
+  clock_print_status();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

@@ -17,11 +17,16 @@ LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
 
 C_SRCS := \
 	kernel/main.c \
+	kernel/hal/clock.c \
 	kernel/hal/console.c \
+	kernel/hal/debug.c \
+	kernel/hal/error.c \
+	kernel/hal/irq.c \
 	kernel/hal/log.c \
 	kernel/hal/panic.c \
 	kernel/hal/sbi.c \
 	kernel/hal/trap.c \
+	kernel/dev/platform_irq.c \
 	kernel/shell/shell.c \
 	kernel/utils/string.c
 

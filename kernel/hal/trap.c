@@ -1,6 +1,10 @@
-#include "csr.h"
+#include "clock.h"
+#include "debug.h"
+#include "irq.h"
 #include "log.h"
+#include "panic.h"
 #include "trap.h"
+#include "csr.h"
 
 extern void trap_entry(void);
 
@@ -73,9 +77,17 @@ void trap_dispatch(struct trap_frame *frame) {
   g_have_last_trap = 1;
 
   if (is_interrupt) {
+    if (code == SCAUSE_SUPERVISOR_TIMER) {
+      clock_handle_interrupt();
+      return;
+    }
+    if (code == SCAUSE_SUPERVISOR_EXTERNAL) {
+      irq_handle_external_interrupt();
+      return;
+    }
+
     log_printf("trap interrupt: %s (code=%lu)\n", trap_interrupt_name(code), code);
-    log_printf("  sepc=0x%lx stval=0x%lx sstatus=0x%lx scause=0x%lx\n",
-               frame->sepc, frame->stval, frame->sstatus, frame->scause);
+    debug_dump_trap_frame(frame);
     return;
   }
 
@@ -89,10 +101,8 @@ void trap_dispatch(struct trap_frame *frame) {
     return;
   }
 
-  log_printf("trap note: unhandled synchronous exception left in reporting-only mode\n");
-  for (;;) {
-    __asm__ volatile("wfi");
-  }
+  debug_dump_trap_frame(frame);
+  panic("unhandled synchronous exception: %s", trap_exception_name(code));
 }
 
 void trap_print_info(void) {
@@ -106,9 +116,11 @@ void trap_print_info(void) {
   log_printf("supported synchronous exceptions:\n");
   log_printf("  illegal instruction, breakpoint, env call, page faults\n");
   log_printf("supported interrupt classes:\n");
-  log_printf("  supervisor timer interrupt, supervisor external interrupt\n");
+  log_printf("  supervisor timer interrupt -> clock layer\n");
+  log_printf("  supervisor external interrupt -> generic IRQ layer -> platform external controller\n");
   log_printf("current stage boundary:\n");
-  log_printf("  OpenSBI handles M-mode; S-mode kernel owns trap entry and reporting\n");
+  log_printf("  OpenSBI handles M-mode and timer firmware call interface only\n");
+  log_printf("  MyVibeOS S-mode owns trap entry, timer tick path, and external IRQ control path\n");
 }
 
 void trap_print_last(void) {
@@ -122,6 +134,7 @@ void trap_print_last(void) {
   log_printf("  sepc=0x%lx\n", g_last_trap.sepc);
   log_printf("  stval=0x%lx\n", g_last_trap.stval);
   log_printf("  sstatus=0x%lx\n", g_last_trap.sstatus);
+  debug_dump_trap_frame(&g_last_trap);
 }
 
 int trap_run_exception_test(void) {

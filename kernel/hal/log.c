@@ -29,10 +29,14 @@ void log_write(const char *s) {
   }
 }
 
+void log_vprintf(const char *fmt, va_list args) {
+  vformat_to(log_sink_putc, 0, fmt, args);
+}
+
 void log_printf(const char *fmt, ...) {
   va_list args;
   va_start(args, fmt);
-  vformat_to(log_sink_putc, 0, fmt, args);
+  log_vprintf(fmt, args);
   va_end(args);
 }
 

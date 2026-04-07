@@ -2,6 +2,8 @@
 
 #define SBI_LEGACY_CONSOLE_PUTCHAR 0x1
 #define SBI_LEGACY_CONSOLE_GETCHAR 0x2
+#define SBI_EXT_TIME 0x54494D45
+#define SBI_EXT_TIME_SET_TIMER 0x0
 #define SBI_EXT_SRST 0x53525354
 #define SBI_EXT_SRST_RESET 0x0
 #define SBI_SRST_SHUTDOWN 0x0
@@ -19,9 +21,9 @@ struct sbiret sbi_ecall(long ext, long fid, long arg0, long arg1, long arg2,
   register long a7 __asm__("a7") = ext;
 
   __asm__ volatile("ecall"
-               : "+r"(a0), "+r"(a1)
-               : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
-               : "memory");
+                   : "+r"(a0), "+r"(a1)
+                   : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
+                   : "memory");
 
   return (struct sbiret){.error = a0, .value = a1};
 }
@@ -35,6 +37,13 @@ int sbi_console_getchar(void) {
   return (int)ret.error;
 }
 
+long sbi_set_timer(uint64_t next_event) {
+  struct sbiret ret = sbi_ecall(SBI_EXT_TIME, SBI_EXT_TIME_SET_TIMER,
+                                (long)next_event, (long)(next_event >> 32),
+                                0, 0, 0, 0);
+  return ret.error;
+}
+
 void sbi_shutdown(void) {
   (void)sbi_ecall(SBI_EXT_SRST, SBI_EXT_SRST_RESET, SBI_SRST_SHUTDOWN,
                   SBI_SRST_REASON_NONE, 0, 0, 0, 0);
@@ -42,4 +51,3 @@ void sbi_shutdown(void) {
     __asm__ volatile("wfi");
   }
 }
-
