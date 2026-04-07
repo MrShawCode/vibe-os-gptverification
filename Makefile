@@ -21,11 +21,13 @@ C_SRCS := \
 	kernel/hal/log.c \
 	kernel/hal/panic.c \
 	kernel/hal/sbi.c \
+	kernel/hal/trap.c \
 	kernel/shell/shell.c \
 	kernel/utils/string.c
 
 ASM_SRCS := \
-	kernel/boot/start.S
+	kernel/boot/start.S \
+	kernel/boot/trap_entry.S
 
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS))
@@ -58,4 +60,3 @@ cscope:
 
 clean:
 	rm -rf $(BUILD_DIR) cscope.out cscope.in.out cscope.po.out cscope.files tags
-

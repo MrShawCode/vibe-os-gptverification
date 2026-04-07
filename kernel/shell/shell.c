@@ -3,6 +3,7 @@
 #include "sbi.h"
 #include "shell.h"
 #include "string.h"
+#include "trap.h"
 
 #define SHELL_INPUT_CAPACITY 128
 
@@ -17,15 +18,31 @@ struct shell_command {
   void (*handler)(struct shell_context *ctx);
 };
 
+static void cmd_help(struct shell_context *ctx);
+static void cmd_dmesg(struct shell_context *ctx);
+static void cmd_halt(struct shell_context *ctx);
+static void cmd_trapinfo(struct shell_context *ctx);
+static void cmd_exptest(struct shell_context *ctx);
+
+static const struct shell_command g_commands[] = {
+    {"help", "show available kernel shell commands", cmd_help},
+    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
+    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
+    {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
+    {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
+};
+
 static void shell_prompt(void) {
   console_write("MyVibeOS> ");
 }
 
 static void cmd_help(struct shell_context *ctx) {
+  size_t i;
   (void)ctx;
-  console_write("help  - show available kernel shell commands\n");
-  console_write("dmesg - show buffered boot/runtime log output\n");
-  console_write("halt  - request shutdown through OpenSBI system reset\n");
+
+  for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
+    log_printf("%s - %s\n", g_commands[i].name, g_commands[i].help);
+  }
 }
 
 static void cmd_dmesg(struct shell_context *ctx) {
@@ -46,11 +63,20 @@ static void cmd_halt(struct shell_context *ctx) {
   sbi_shutdown();
 }
 
-static const struct shell_command g_commands[] = {
-    {"help", "show available kernel shell commands", cmd_help},
-    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
-    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
-};
+static void cmd_trapinfo(struct shell_context *ctx) {
+  (void)ctx;
+  trap_print_info();
+}
+
+static void cmd_exptest(struct shell_context *ctx) {
+  (void)ctx;
+  log_printf("exptest: triggering a controlled illegal instruction trap\n");
+  if (trap_run_exception_test()) {
+    trap_print_last();
+  } else {
+    log_printf("exptest: no trap snapshot was recorded\n");
+  }
+}
 
 static void execute_command(struct shell_context *ctx, const char *line) {
   size_t i;
