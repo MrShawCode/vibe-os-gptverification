@@ -3,9 +3,12 @@
 
 #include "types.h"
 
-#define SSTATUS_SIE (1UL << 1)
-#define SIE_STIE    (1UL << 5)
-#define SIE_SEIE    (1UL << 9)
+#define SSTATUS_SIE  (1UL << 1)
+#define SSTATUS_SPIE (1UL << 5)
+#define SSTATUS_SPP  (1UL << 8)
+#define SSTATUS_SUM  (1UL << 18)
+#define SIE_STIE     (1UL << 5)
+#define SIE_SEIE     (1UL << 9)
 
 static inline uint64_t csr_read_sstatus(void) {
   uint64_t value;
@@ -69,6 +72,10 @@ static inline void csr_write_satp(uint64_t value) {
 
 static inline void csr_set_sstatus_bits(uint64_t mask) {
   __asm__ volatile("csrs sstatus, %0" :: "r"(mask));
+}
+
+static inline void csr_clear_sstatus_bits(uint64_t mask) {
+  __asm__ volatile("csrc sstatus, %0" :: "r"(mask));
 }
 
 static inline void csr_set_sie_bits(uint64_t mask) {

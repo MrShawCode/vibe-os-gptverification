@@ -15,6 +15,7 @@
 #define PAGING_PAGE_READ  (1UL << 1)
 #define PAGING_PAGE_WRITE (1UL << 2)
 #define PAGING_PAGE_EXEC  (1UL << 3)
+#define PAGING_PAGE_USER  (1UL << 4)
 
 struct paging_info {
   uint64_t satp_value;

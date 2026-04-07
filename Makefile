@@ -45,7 +45,8 @@ C_SRCS := \
 
 ASM_SRCS := \
 	kernel/boot/start.S \
-	kernel/boot/trap_entry.S
+	kernel/boot/trap_entry.S \
+	kernel/proc/user_enter.S
 
 USER_C_SRCS := \
 	user/apps/hello.c \

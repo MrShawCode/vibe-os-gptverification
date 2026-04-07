@@ -2,25 +2,10 @@
 #include "paging.h"
 #include "uapp.h"
 
-struct elf64_ehdr {
-  unsigned char e_ident[16];
-  uint16_t e_type;
-  uint16_t e_machine;
-  uint32_t e_version;
-  uint64_t e_entry;
-  uint64_t e_phoff;
-  uint64_t e_shoff;
-  uint32_t e_flags;
-  uint16_t e_ehsize;
-  uint16_t e_phentsize;
-  uint16_t e_phnum;
-  uint16_t e_shentsize;
-  uint16_t e_shnum;
-  uint16_t e_shstrndx;
-};
-
 extern const uint8_t _binary_build_user_hello_elf_start[];
 extern const uint8_t _binary_build_user_hello_elf_end[];
+
+static struct uapp_blob g_hello_blob;
 
 static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
   if (size < sizeof(struct elf64_ehdr)) {
@@ -32,20 +17,26 @@ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
          ehdr->e_ident[3] == 'F';
 }
 
+const struct uapp_blob *uapp_hello_blob(void) {
+  g_hello_blob.start = _binary_build_user_hello_elf_start;
+  g_hello_blob.end = _binary_build_user_hello_elf_end;
+  g_hello_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_hello_blob.start;
+  g_hello_blob.size = (uint64_t)(uintptr_t)(g_hello_blob.end - g_hello_blob.start);
+  return &g_hello_blob;
+}
+
 void uapp_print_info(void) {
-  const uint8_t *start = _binary_build_user_hello_elf_start;
-  const uint8_t *end = _binary_build_user_hello_elf_end;
-  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)start;
-  uint64_t size = (uint64_t)(uintptr_t)(end - start);
+  const struct uapp_blob *blob = uapp_hello_blob();
+  const struct elf64_ehdr *ehdr = blob->ehdr;
 
   log_printf("embedded user app:\n");
   log_printf("  name=hello\n");
   log_printf("  source=user/apps/hello.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
   log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
   log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
-             (uint64_t)(uintptr_t)start, (uint64_t)(uintptr_t)end, size);
+             (uint64_t)(uintptr_t)blob->start, (uint64_t)(uintptr_t)blob->end, blob->size);
 
-  if (!uapp_has_valid_elf(ehdr, size)) {
+  if (!uapp_has_valid_elf(ehdr, blob->size)) {
     log_printf("  elf status=invalid or truncated\n");
     return;
   }

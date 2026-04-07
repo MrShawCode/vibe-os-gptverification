@@ -38,13 +38,14 @@ static void cmd_paging(struct shell_context *ctx);
 static void cmd_heaptest(struct shell_context *ctx);
 static void cmd_psmodel(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
+static void cmd_loadtest(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
     {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
     {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
     {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
-    {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
+    {"exptest", "trigger a controlled illegal instruction trap and print trap registers", cmd_exptest},
     {"irqstat", "show registered IRQ lines and controller summary", cmd_irqstat},
     {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
     {"raminfo", "show DTB-derived RAM bounds and page allocator region", cmd_raminfo},
@@ -53,6 +54,7 @@ static const struct shell_command g_commands[] = {
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
     {"psmodel", "show the first-version process model summary", cmd_psmodel},
     {"uappinfo", "show the embedded hello-world user ELF summary", cmd_uappinfo},
+    {"loadtest", "load the embedded hello-world ELF, switch to user mode, and return", cmd_loadtest},
 };
 
 static void shell_prompt(void) {
@@ -139,6 +141,11 @@ static void cmd_psmodel(struct shell_context *ctx) {
 static void cmd_uappinfo(struct shell_context *ctx) {
   (void)ctx;
   uapp_print_info();
+}
+
+static void cmd_loadtest(struct shell_context *ctx) {
+  (void)ctx;
+  proc_run_loadtest();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

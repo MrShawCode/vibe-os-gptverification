@@ -1,8 +1,9 @@
 #ifndef MYVIBEOS_PROC_H
 #define MYVIBEOS_PROC_H
 
-#include "types.h"
 #include "paging.h"
+#include "trap.h"
+#include "types.h"
 
 #define PROC_MAX_NAME 32
 #define PROC_PID_MIN 1UL
@@ -55,6 +56,8 @@ struct proc_model_info {
 
 void proc_init(void);
 void proc_print_model(void);
+int proc_run_loadtest(void);
+int proc_handle_user_trap(struct trap_frame *frame);
 const struct process *proc_current(void);
 const struct proc_model_info *proc_model_info(void);
 

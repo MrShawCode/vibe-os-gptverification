@@ -45,6 +45,17 @@ void *memset(void *dst, int value, size_t len) {
   return dst;
 }
 
+void *memcpy(void *dst, const void *src, size_t len) {
+  size_t i;
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+
+  for (i = 0; i < len; ++i) {
+    d[i] = s[i];
+  }
+  return dst;
+}
+
 static void format_put_unsigned(format_putc_fn putc_fn, void *ctx, uint64_t value,
                                 unsigned base, int min_width) {
   char buf[32];

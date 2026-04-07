@@ -3,6 +3,7 @@
 #include "irq.h"
 #include "log.h"
 #include "panic.h"
+#include "proc.h"
 #include "trap.h"
 #include "csr.h"
 
@@ -10,6 +11,7 @@ extern void trap_entry(void);
 
 #define SCAUSE_INTERRUPT_BIT (1UL << 63)
 #define SCAUSE_CODE_MASK (~SCAUSE_INTERRUPT_BIT)
+#define SCAUSE_USER_ECALL 8UL
 #define SCAUSE_ILLEGAL_INSTRUCTION 2UL
 #define SCAUSE_SUPERVISOR_TIMER 5UL
 #define SCAUSE_SUPERVISOR_EXTERNAL 9UL
@@ -88,6 +90,10 @@ void trap_dispatch(struct trap_frame *frame) {
 
     log_printf("trap interrupt: %s (code=%lu)\n", trap_interrupt_name(code), code);
     debug_dump_trap_frame(frame);
+    return;
+  }
+
+  if (code == SCAUSE_USER_ECALL && proc_handle_user_trap(frame)) {
     return;
   }
 
