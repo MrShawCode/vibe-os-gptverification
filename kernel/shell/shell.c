@@ -3,6 +3,7 @@
 #include "irq.h"
 #include "log.h"
 #include "mm.h"
+#include "paging.h"
 #include "sbi.h"
 #include "shell.h"
 #include "string.h"
@@ -30,6 +31,7 @@ static void cmd_irqstat(struct shell_context *ctx);
 static void cmd_ticks(struct shell_context *ctx);
 static void cmd_raminfo(struct shell_context *ctx);
 static void cmd_simplememtest(struct shell_context *ctx);
+static void cmd_paging(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -41,6 +43,7 @@ static const struct shell_command g_commands[] = {
     {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
     {"raminfo", "show DTB-derived RAM bounds and page allocator region", cmd_raminfo},
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
+    {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
 };
 
 static void shell_prompt(void) {
@@ -107,6 +110,11 @@ static void cmd_raminfo(struct shell_context *ctx) {
 static void cmd_simplememtest(struct shell_context *ctx) {
   (void)ctx;
   mm_run_simple_memtest();
+}
+
+static void cmd_paging(struct shell_context *ctx) {
+  (void)ctx;
+  paging_print_status();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

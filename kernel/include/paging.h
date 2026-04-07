@@ -1,0 +1,30 @@
+#ifndef MYVIBEOS_PAGING_H
+#define MYVIBEOS_PAGING_H
+
+#include "types.h"
+
+#define PAGING_MMIO_BASE 0x00000000UL
+#define PAGING_MMIO_END  0x40000000UL
+#define PAGING_USER_LOAD_BASE 0x0000000040000000UL
+#define PAGING_USER_LOAD_END  0x0000000080000000UL
+#define PAGING_USER_STACK_TOP 0x0000003ffffff000UL
+
+struct paging_info {
+  uint64_t satp_value;
+  uint64_t root_pt_pa;
+  uint64_t mapped_pages;
+  uint64_t mmio_base;
+  uint64_t mmio_end;
+  uint64_t kernel_va_base;
+  uint64_t kernel_va_end;
+  uint64_t ram_identity_base;
+  uint64_t ram_identity_end;
+  int enabled;
+};
+
+void paging_init(void);
+void paging_enable(void);
+void paging_print_status(void);
+const struct paging_info *paging_get_info(void);
+
+#endif

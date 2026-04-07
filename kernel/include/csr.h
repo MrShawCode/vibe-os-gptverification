@@ -43,6 +43,12 @@ static inline uint64_t csr_read_sie(void) {
   return value;
 }
 
+static inline uint64_t csr_read_satp(void) {
+  uint64_t value;
+  __asm__ volatile("csrr %0, satp" : "=r"(value));
+  return value;
+}
+
 static inline uint64_t csr_read_time(void) {
   uint64_t value;
   __asm__ volatile("rdtime %0" : "=r"(value));
@@ -57,6 +63,10 @@ static inline void csr_write_sscratch(uint64_t value) {
   __asm__ volatile("csrw sscratch, %0" :: "r"(value));
 }
 
+static inline void csr_write_satp(uint64_t value) {
+  __asm__ volatile("csrw satp, %0" :: "r"(value));
+}
+
 static inline void csr_set_sstatus_bits(uint64_t mask) {
   __asm__ volatile("csrs sstatus, %0" :: "r"(mask));
 }
@@ -67,6 +77,10 @@ static inline void csr_set_sie_bits(uint64_t mask) {
 
 static inline void csr_clear_sie_bits(uint64_t mask) {
   __asm__ volatile("csrc sie, %0" :: "r"(mask));
+}
+
+static inline void csr_sfence_vma(void) {
+  __asm__ volatile("sfence.vma zero, zero" ::: "memory");
 }
 
 #endif
