@@ -1,3 +1,4 @@
+#include "block.h"
 #include "clock.h"
 #include "console.h"
 #include "heap.h"
@@ -39,6 +40,7 @@ static void cmd_heaptest(struct shell_context *ctx);
 static void cmd_psmodel(struct shell_context *ctx);
 static void cmd_ps(struct shell_context *ctx);
 static void cmd_timerqueue(struct shell_context *ctx);
+static void cmd_blkstat(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
 
@@ -57,6 +59,7 @@ static const struct shell_command g_commands[] = {
     {"psmodel", "show the fork+semaphore process model summary", cmd_psmodel},
     {"ps", "show idle, kernel, and user execution entities", cmd_ps},
     {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
+    {"blkstat", "show virtio-blk init status, fixed 64 MiB disk, and storage layering summary", cmd_blkstat},
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
     {"loadtest", "load the embedded pcdemo ELF, run fork+semaphore producer-consumer demo, and return", cmd_loadtest},
 };
@@ -149,6 +152,11 @@ static void cmd_ps(struct shell_context *ctx) {
 static void cmd_timerqueue(struct shell_context *ctx) {
   (void)ctx;
   proc_print_timer_queue();
+}
+
+static void cmd_blkstat(struct shell_context *ctx) {
+  (void)ctx;
+  blk_print_status();
 }
 
 static void cmd_uappinfo(struct shell_context *ctx) {

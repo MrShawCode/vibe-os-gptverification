@@ -2,6 +2,7 @@ PROJECT := MyVibeOS
 BUILD_DIR := build
 ELF := $(BUILD_DIR)/$(PROJECT).elf
 MAP := $(BUILD_DIR)/$(PROJECT).map
+DISK_IMG := $(BUILD_DIR)/disk64.img
 USER_BUILD_DIR := $(BUILD_DIR)/user
 USER_APP := pcdemo
 USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
@@ -36,6 +37,7 @@ C_SRCS := \
 	kernel/hal/sbi.c \
 	kernel/hal/trap.c \
 	kernel/dev/platform_irq.c \
+	kernel/dev/virtio_blk.c \
 	kernel/mm/heap.c \
 	kernel/mm/page_alloc.c \
 	kernel/mm/paging.c \
@@ -63,11 +65,14 @@ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
 USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
 	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
 
-QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
+QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
+	-drive file=$(DISK_IMG),if=none,format=raw,id=vd0 \
+	-device virtio-blk-device,drive=vd0 \
+	-kernel $(ELF)
 
 .PHONY: all run clean cscope
 
-all: $(ELF)
+all: $(ELF) $(DISK_IMG)
 
 $(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
 	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
@@ -79,6 +84,9 @@ $(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
 	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
 		--rename-section .data=.data.uapp,alloc,load,data,contents \
 		$< $@
+
+$(DISK_IMG): | $(BUILD_DIR)
+	truncate -s 64M $@
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -102,7 +110,7 @@ $(BUILD_DIR):
 $(USER_BUILD_DIR):
 	@mkdir -p $(USER_BUILD_DIR)
 
-run: $(ELF)
+run: $(ELF) $(DISK_IMG)
 	$(QEMU) $(QEMUFLAGS)
 
 cscope:
