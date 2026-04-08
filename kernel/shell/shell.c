@@ -13,6 +13,7 @@
 #include "string.h"
 #include "trap.h"
 #include "uapp.h"
+#include "vfs.h"
 
 #define SHELL_INPUT_CAPACITY 128
 
@@ -43,6 +44,8 @@ static void cmd_ps(struct shell_context *ctx);
 static void cmd_timerqueue(struct shell_context *ctx);
 static void cmd_blkstat(struct shell_context *ctx);
 static void cmd_fatinfo(struct shell_context *ctx);
+static void cmd_mounts(struct shell_context *ctx);
+static void cmd_tree(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
 
@@ -63,6 +66,8 @@ static const struct shell_command g_commands[] = {
     {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
     {"blkstat", "show virtio-blk init status, fixed 64 MiB disk, and storage layering summary", cmd_blkstat},
     {"fatinfo", "show FAT32 BPB fields, root summary, required dirs, and mount status", cmd_fatinfo},
+    {"mounts", "show active VFS mount point, fs type, and root vnode summary", cmd_mounts},
+    {"tree", "show the root VFS tree and the preloaded image files/directories", cmd_tree},
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
     {"loadtest", "load the embedded pcdemo ELF, run fork+semaphore producer-consumer demo, and return", cmd_loadtest},
 };
@@ -165,6 +170,16 @@ static void cmd_blkstat(struct shell_context *ctx) {
 static void cmd_fatinfo(struct shell_context *ctx) {
   (void)ctx;
   fat_print_info();
+}
+
+static void cmd_mounts(struct shell_context *ctx) {
+  (void)ctx;
+  vfs_print_mounts();
+}
+
+static void cmd_tree(struct shell_context *ctx) {
+  (void)ctx;
+  vfs_print_tree();
 }
 
 static void cmd_uappinfo(struct shell_context *ctx) {

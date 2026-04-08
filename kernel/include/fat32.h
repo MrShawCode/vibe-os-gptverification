@@ -25,8 +25,19 @@ struct fat_info {
   char sample_preview[64];
 };
 
+struct fat_node_info {
+  char name[13];
+  char path[32];
+  uint32_t first_cluster;
+  uint32_t size;
+  int is_dir;
+};
+
 void fat_init(void);
 void fat_print_info(void);
 const struct fat_info *fat_get_info(void);
+int fat_lookup_path(const char *path, struct fat_node_info *out);
+int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count);
+int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size);
 
 #endif

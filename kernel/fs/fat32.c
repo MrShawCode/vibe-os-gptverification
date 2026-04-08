@@ -40,6 +40,13 @@ static int ascii_upper(int ch) {
   return ch;
 }
 
+static int ascii_lower(int ch) {
+  if (ch >= 'A' && ch <= 'Z') {
+    return ch - 'A' + 'a';
+  }
+  return ch;
+}
+
 static void copy_cstr(char *dst, size_t cap, const char *src) {
   size_t i = 0;
 
@@ -109,7 +116,7 @@ static void fat_format_short_name(const uint8_t *entry, char *out) {
     if (ch == ' ') {
       break;
     }
-    out[pos++] = (char)ascii_upper((int)ch);
+    out[pos++] = (char)ascii_lower((int)ch);
   }
   if (entry[8] != ' ') {
     out[pos++] = '.';
@@ -118,7 +125,7 @@ static void fat_format_short_name(const uint8_t *entry, char *out) {
       if (ch == ' ') {
         break;
       }
-      out[pos++] = (char)ascii_upper((int)ch);
+      out[pos++] = (char)ascii_lower((int)ch);
     }
   }
   out[pos] = '\0';
@@ -177,6 +184,30 @@ static const char *fat_next_component(const char *path, char *component, size_t 
   return path;
 }
 
+static void fat_build_child_path(const char *dir_path, const char *name, char *out, size_t cap) {
+  size_t pos = 0;
+  size_t i = 0;
+
+  if (cap == 0) {
+    return;
+  }
+  if (strcmp(dir_path, "/") == 0) {
+    out[pos++] = '/';
+  } else {
+    while (dir_path[i] != '\0' && pos + 1 < cap) {
+      out[pos++] = dir_path[i++];
+    }
+    if (pos + 1 < cap) {
+      out[pos++] = '/';
+    }
+  }
+  i = 0;
+  while (name[i] != '\0' && pos + 1 < cap) {
+    out[pos++] = name[i++];
+  }
+  out[pos] = '\0';
+}
+
 static int fat_lookup_in_directory(uint32_t dir_cluster, const char *name, struct fat_dirent_view *out) {
   uint32_t current = dir_cluster;
   int rc = MYV_EOK;
@@ -207,7 +238,7 @@ static int fat_lookup_in_directory(uint32_t dir_cluster, const char *name, struc
   return MYV_ENODEV;
 }
 
-static int fat_resolve_path(const char *path, struct fat_dirent_view *out) {
+static int fat_resolve_path_view(const char *path, struct fat_dirent_view *out) {
   const char *cursor = path;
   uint32_t dir_cluster = g_fat_info.root_cluster;
   char component[16];
@@ -250,13 +281,13 @@ static int fat_resolve_path(const char *path, struct fat_dirent_view *out) {
   }
 }
 
-static int fat_read_file(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
+static int fat_read_file_internal(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
   struct fat_dirent_view file;
   uint32_t current;
   uint32_t copied = 0;
   int rc;
 
-  rc = fat_resolve_path(path, &file);
+  rc = fat_resolve_path_view(path, &file);
   if (rc != MYV_EOK) {
     return rc;
   }
@@ -330,7 +361,7 @@ static int fat_check_required_layout(void) {
 
   for (i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
     struct fat_dirent_view view;
-    int rc = fat_resolve_path(required[i], &view);
+    int rc = fat_resolve_path_view(required[i], &view);
     if (rc != MYV_EOK) {
       return rc;
     }
@@ -422,8 +453,8 @@ void fat_init(void) {
   }
   g_fat_info.required_layout_ok = 1;
 
-  rc = fat_read_file("/etc/motd.txt", g_fat_info.sample_preview,
-                     (uint32_t)sizeof(g_fat_info.sample_preview), &sample_size);
+  rc = fat_read_file_internal("/etc/motd.txt", g_fat_info.sample_preview,
+                              (uint32_t)sizeof(g_fat_info.sample_preview), &sample_size);
   if (rc == MYV_EOK) {
     g_fat_info.sample_file_size = sample_size;
     g_fat_info.can_read_files = 1;
@@ -479,3 +510,89 @@ void fat_print_info(void) {
 const struct fat_info *fat_get_info(void) {
   return &g_fat_info;
 }
+
+int fat_lookup_path(const char *path, struct fat_node_info *out) {
+  struct fat_dirent_view view;
+  int rc;
+
+  if (out == 0) {
+    return MYV_EINVAL;
+  }
+  rc = fat_resolve_path_view(path, &view);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  memset(out, 0, sizeof(*out));
+  copy_cstr(out->name, sizeof(out->name), view.name);
+  copy_cstr(out->path, sizeof(out->path), path);
+  out->first_cluster = view.first_cluster;
+  out->size = view.size;
+  out->is_dir = (view.attr & FAT_ATTR_DIRECTORY) != 0;
+  return MYV_EOK;
+}
+
+int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count) {
+  struct fat_dirent_view dir;
+  uint32_t dir_cluster;
+  uint32_t current;
+  size_t count = 0;
+  int rc;
+
+  if (entries == 0 || out_count == 0 || cap == 0) {
+    return MYV_EINVAL;
+  }
+  rc = fat_resolve_path_view(path, &dir);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  if ((dir.attr & FAT_ATTR_DIRECTORY) == 0) {
+    return MYV_ESTATE;
+  }
+  dir_cluster = strcmp(path, "/") == 0 ? g_fat_info.root_cluster : dir.first_cluster;
+  current = dir_cluster;
+
+  while (current >= 2U && current < FAT_CLUSTER_END) {
+    size_t offset;
+    rc = fat_read_cluster(current, g_fat_cluster);
+    if (rc != MYV_EOK) {
+      return rc;
+    }
+    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
+      struct fat_dirent_view view;
+      int parsed = fat_parse_dirent(&g_fat_cluster[offset], &view);
+      if (parsed == 0) {
+        *out_count = count;
+        return MYV_EOK;
+      }
+      if (parsed < 0 || strcmp(view.name, ".") == 0 || strcmp(view.name, "..") == 0) {
+        continue;
+      }
+      if (count >= cap) {
+        *out_count = count;
+        return MYV_ERANGE;
+      }
+      memset(&entries[count], 0, sizeof(entries[count]));
+      copy_cstr(entries[count].name, sizeof(entries[count].name), view.name);
+      fat_build_child_path(path, view.name, entries[count].path, sizeof(entries[count].path));
+      entries[count].first_cluster = view.first_cluster;
+      entries[count].size = view.size;
+      entries[count].is_dir = (view.attr & FAT_ATTR_DIRECTORY) != 0;
+      ++count;
+    }
+    current = fat_next_cluster(current, &rc);
+    if (rc != MYV_EOK) {
+      return rc;
+    }
+  }
+
+  *out_count = count;
+  return MYV_EOK;
+}
+
+int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
+  if (buffer == 0 || out_size == 0) {
+    return MYV_EINVAL;
+  }
+  return fat_read_file_internal(path, buffer, capacity, out_size);
+}
+

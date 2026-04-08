@@ -40,6 +40,7 @@ C_SRCS := \
 	kernel/dev/platform_irq.c \
 	kernel/dev/virtio_blk.c \
 	kernel/fs/fat32.c \
+	kernel/fs/vfs.c \
 	kernel/mm/heap.c \
 	kernel/mm/page_alloc.c \
 	kernel/mm/paging.c \
