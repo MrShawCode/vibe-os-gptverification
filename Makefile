@@ -13,6 +13,7 @@ CC := $(CROSS)gcc
 LD := $(CC)
 OBJDUMP := $(CROSS)objdump
 OBJCOPY := $(CROSS)objcopy
+PYTHON ?= python3
 
 QEMU ?= qemu-system-riscv64
 
@@ -38,6 +39,7 @@ C_SRCS := \
 	kernel/hal/trap.c \
 	kernel/dev/platform_irq.c \
 	kernel/dev/virtio_blk.c \
+	kernel/fs/fat32.c \
 	kernel/mm/heap.c \
 	kernel/mm/page_alloc.c \
 	kernel/mm/paging.c \
@@ -85,8 +87,9 @@ $(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
 		--rename-section .data=.data.uapp,alloc,load,data,contents \
 		$< $@
 
-$(DISK_IMG): | $(BUILD_DIR)
+$(DISK_IMG): host-tools/make_fat32_layout.py | $(BUILD_DIR)
 	truncate -s 64M $@
+	$(PYTHON) host-tools/make_fat32_layout.py $@
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
