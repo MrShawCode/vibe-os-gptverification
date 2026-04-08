@@ -3,7 +3,7 @@ BUILD_DIR := build
 ELF := $(BUILD_DIR)/$(PROJECT).elf
 MAP := $(BUILD_DIR)/$(PROJECT).map
 USER_BUILD_DIR := $(BUILD_DIR)/user
-USER_APP := sleepdemo
+USER_APP := pcdemo
 USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
 USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
 

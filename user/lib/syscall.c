@@ -34,3 +34,43 @@ int user_sleep_ticks(unsigned long ticks) {
 int user_sleep_seconds(unsigned long seconds) {
   return user_sleep_ticks(seconds * USER_SLEEP_TICKS_PER_SECOND);
 }
+
+int user_fork(void) {
+  return (int)user_syscall3(USER_SYS_FORK, 0, 0, 0);
+}
+
+int user_sem_init(int sem_id, int value) {
+  return (int)user_syscall3(USER_SYS_SEM_INIT, (unsigned long)sem_id, (unsigned long)value, 0);
+}
+
+int user_sem_wait(int sem_id) {
+  return (int)user_syscall3(USER_SYS_SEM_WAIT, (unsigned long)sem_id, 0, 0);
+}
+
+int user_sem_post(int sem_id) {
+  return (int)user_syscall3(USER_SYS_SEM_POST, (unsigned long)sem_id, 0, 0);
+}
+
+int user_pc_produce_reserve(void) {
+  return (int)user_syscall3(USER_SYS_PC_PRODUCE_RESERVE, 0, 0, 0);
+}
+
+int user_pc_buffer_put(int item) {
+  return (int)user_syscall3(USER_SYS_PC_BUFFER_PUT, (unsigned long)item, 0, 0);
+}
+
+int user_pc_buffer_get(void) {
+  return (int)user_syscall3(USER_SYS_PC_BUFFER_GET, 0, 0, 0);
+}
+
+int user_pc_consume_commit(int item) {
+  return (int)user_syscall3(USER_SYS_PC_CONSUME_COMMIT, (unsigned long)item, 0, 0);
+}
+
+int user_pc_should_stop(void) {
+  return (int)user_syscall3(USER_SYS_PC_SHOULD_STOP, 0, 0, 0);
+}
+
+int user_pc_claim_role(void) {
+  return (int)user_syscall3(USER_SYS_PC_CLAIM_ROLE, 0, 0, 0);
+}

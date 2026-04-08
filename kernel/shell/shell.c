@@ -54,11 +54,11 @@ static const struct shell_command g_commands[] = {
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
-    {"psmodel", "show the blocking/wakeup process model summary", cmd_psmodel},
-    {"ps", "show idle, kernel, and transient user execution entities", cmd_ps},
+    {"psmodel", "show the fork+semaphore process model summary", cmd_psmodel},
+    {"ps", "show idle, kernel, and user execution entities", cmd_ps},
     {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
-    {"loadtest", "load the embedded sleepdemo ELF, drive sleep/wakeup, and return", cmd_loadtest},
+    {"loadtest", "load the embedded pcdemo ELF, run fork+semaphore producer-consumer demo, and return", cmd_loadtest},
 };
 
 static void shell_prompt(void) {
@@ -68,7 +68,6 @@ static void shell_prompt(void) {
 static void cmd_help(struct shell_context *ctx) {
   size_t i;
   (void)ctx;
-
   for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
     log_printf("%s - %s\n", g_commands[i].name, g_commands[i].help);
   }
@@ -164,18 +163,15 @@ static void cmd_loadtest(struct shell_context *ctx) {
 
 static void execute_command(struct shell_context *ctx, const char *line) {
   size_t i;
-
   if (line[0] == '\0') {
     return;
   }
-
   for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
     if (strcmp(line, g_commands[i].name) == 0) {
       g_commands[i].handler(ctx);
       return;
     }
   }
-
   log_printf("unknown command: %s\n", line);
 }
 
@@ -186,16 +182,13 @@ void shell_run(uint64_t hartid, uint64_t fdt_addr) {
 
   log_printf("kernel shell ready: hartid=%lu fdt=0x%lx\n", ctx.hartid, ctx.fdt_addr);
   log_printf("type 'help' to list commands\n");
-
   shell_prompt();
 
   for (;;) {
     int ch = console_getc();
-
     if (ch < 0) {
       continue;
     }
-
     if (ch == '\r' || ch == '\n') {
       console_write("\n");
       line[len] = '\0';
@@ -204,13 +197,11 @@ void shell_run(uint64_t hartid, uint64_t fdt_addr) {
       shell_prompt();
       continue;
     }
-
     if ((ch == '\b' || ch == 127) && len > 0) {
       --len;
       console_write("\b \b");
       continue;
     }
-
     if (ch >= 32 && ch <= 126) {
       if (len + 1 < SHELL_INPUT_CAPACITY) {
         line[len++] = (char)ch;

@@ -7,6 +7,17 @@
 #define USER_SYS_EXIT  2UL
 #define USER_SYS_YIELD 3UL
 #define USER_SYS_SLEEP 4UL
+#define USER_SYS_FORK  5UL
+#define USER_SYS_SEM_INIT 6UL
+#define USER_SYS_SEM_WAIT 7UL
+#define USER_SYS_SEM_POST 8UL
+#define USER_SYS_PC_PRODUCE_RESERVE 9UL
+#define USER_SYS_PC_BUFFER_PUT 10UL
+#define USER_SYS_PC_BUFFER_GET 11UL
+#define USER_SYS_PC_CONSUME_COMMIT 12UL
+#define USER_SYS_PC_SHOULD_STOP 13UL
+#define USER_SYS_PC_CLAIM_ROLE 14UL
+
 #define USER_SLEEP_TICKS_PER_SECOND 10UL
 
 long user_syscall3(unsigned long num, unsigned long arg0, unsigned long arg1, unsigned long arg2);
@@ -15,6 +26,16 @@ void user_exit(int code);
 void user_yield(void);
 int user_sleep_ticks(unsigned long ticks);
 int user_sleep_seconds(unsigned long seconds);
+int user_fork(void);
+int user_sem_init(int sem_id, int value);
+int user_sem_wait(int sem_id);
+int user_sem_post(int sem_id);
+int user_pc_produce_reserve(void);
+int user_pc_buffer_put(int item);
+int user_pc_buffer_get(void);
+int user_pc_consume_commit(int item);
+int user_pc_should_stop(void);
+int user_pc_claim_role(void);
 int printf(const char *fmt, ...);
 
 #endif
