@@ -26,3 +26,11 @@ void user_exit(int code) {
 void user_yield(void) {
   (void)user_syscall3(USER_SYS_YIELD, 0, 0, 0);
 }
+
+int user_sleep_ticks(unsigned long ticks) {
+  return (int)user_syscall3(USER_SYS_SLEEP, ticks, 0, 0);
+}
+
+int user_sleep_seconds(unsigned long seconds) {
+  return user_sleep_ticks(seconds * USER_SLEEP_TICKS_PER_SECOND);
+}

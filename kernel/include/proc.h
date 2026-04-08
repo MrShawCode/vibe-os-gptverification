@@ -14,7 +14,7 @@
 #define PROC_MODEL_USER_STACK_SIZE (16UL * 1024UL)
 #define PROC_SCHED_TIMESLICE_TICKS 1UL
 #define PROC_SCHED_TIMESLICE_TIME_UNITS CLOCK_TICK_INTERVAL
-#define PROC_SCHED_DEBUG_PRINT_LIMIT 10UL
+#define PROC_SLEEP_TICKS_PER_SECOND 10UL
 
 enum proc_flag_bits {
   PROC_FLAG_IDLE = 1UL << 0,
@@ -69,7 +69,7 @@ struct proc_model_info {
 void proc_init(void);
 void proc_print_model(void);
 void proc_print_ps(void);
-void proc_print_sched_info(void);
+void proc_print_timer_queue(void);
 int proc_run_loadtest(void);
 int proc_handle_user_trap(struct trap_frame *frame);
 int proc_handle_timer_interrupt(struct trap_frame *frame);

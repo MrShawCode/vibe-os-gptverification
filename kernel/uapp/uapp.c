@@ -2,8 +2,8 @@
 #include "paging.h"
 #include "uapp.h"
 
-extern const uint8_t _binary_build_user_bigloop_elf_start[];
-extern const uint8_t _binary_build_user_bigloop_elf_end[];
+extern const uint8_t _binary_build_user_sleepdemo_elf_start[];
+extern const uint8_t _binary_build_user_sleepdemo_elf_end[];
 
 static struct uapp_blob g_default_blob;
 
@@ -18,15 +18,15 @@ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
 }
 
 const struct uapp_blob *uapp_default_blob(void) {
-  g_default_blob.start = _binary_build_user_bigloop_elf_start;
-  g_default_blob.end = _binary_build_user_bigloop_elf_end;
+  g_default_blob.start = _binary_build_user_sleepdemo_elf_start;
+  g_default_blob.end = _binary_build_user_sleepdemo_elf_end;
   g_default_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_default_blob.start;
   g_default_blob.size = (uint64_t)(uintptr_t)(g_default_blob.end - g_default_blob.start);
   return &g_default_blob;
 }
 
 const char *uapp_default_name(void) {
-  return "bigloop";
+  return "sleepdemo";
 }
 
 void uapp_print_info(void) {
@@ -35,7 +35,7 @@ void uapp_print_info(void) {
 
   log_printf("embedded user app:\n");
   log_printf("  default name=%s\n", uapp_default_name());
-  log_printf("  source=user/apps/bigloop.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
+  log_printf("  source=user/apps/sleepdemo.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
   log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
   log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
              (uint64_t)(uintptr_t)blob->start, (uint64_t)(uintptr_t)blob->end, blob->size);
@@ -51,6 +51,6 @@ void uapp_print_info(void) {
              (uint64_t)ehdr->e_phnum, (uint64_t)ehdr->e_shnum);
   log_printf("  expected entry=0x%lx future load_base=0x%lx future user_stack_top=0x%lx\n",
              ehdr->e_entry, (uint64_t)PAGING_USER_LOAD_BASE, (uint64_t)PAGING_USER_STACK_TOP);
-  log_printf("  loadtest default: stage 5.2 still reuses the chapter-4 loader path and now points it at %s\n",
+  log_printf("  loadtest default: stage 5.3 still reuses the chapter-4 loader path and now points it at %s\n",
              uapp_default_name());
 }

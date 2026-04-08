@@ -38,7 +38,7 @@ static void cmd_paging(struct shell_context *ctx);
 static void cmd_heaptest(struct shell_context *ctx);
 static void cmd_psmodel(struct shell_context *ctx);
 static void cmd_ps(struct shell_context *ctx);
-static void cmd_schedinfo(struct shell_context *ctx);
+static void cmd_timerqueue(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
 
@@ -54,11 +54,11 @@ static const struct shell_command g_commands[] = {
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
-    {"psmodel", "show the timer-driven process/scheduler model summary", cmd_psmodel},
+    {"psmodel", "show the blocking/wakeup process model summary", cmd_psmodel},
     {"ps", "show idle, kernel, and transient user execution entities", cmd_ps},
-    {"schedinfo", "show round-robin timeslice and scheduling counters", cmd_schedinfo},
+    {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
-    {"loadtest", "load the embedded bigloop ELF, schedule it by timer slice, and return", cmd_loadtest},
+    {"loadtest", "load the embedded sleepdemo ELF, drive sleep/wakeup, and return", cmd_loadtest},
 };
 
 static void shell_prompt(void) {
@@ -147,9 +147,9 @@ static void cmd_ps(struct shell_context *ctx) {
   proc_print_ps();
 }
 
-static void cmd_schedinfo(struct shell_context *ctx) {
+static void cmd_timerqueue(struct shell_context *ctx) {
   (void)ctx;
-  proc_print_sched_info();
+  proc_print_timer_queue();
 }
 
 static void cmd_uappinfo(struct shell_context *ctx) {
