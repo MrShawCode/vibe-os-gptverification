@@ -2,10 +2,10 @@
 #include "paging.h"
 #include "uapp.h"
 
-extern const uint8_t _binary_build_user_hello_elf_start[];
-extern const uint8_t _binary_build_user_hello_elf_end[];
+extern const uint8_t _binary_build_user_yielddemo_elf_start[];
+extern const uint8_t _binary_build_user_yielddemo_elf_end[];
 
-static struct uapp_blob g_hello_blob;
+static struct uapp_blob g_default_blob;
 
 static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
   if (size < sizeof(struct elf64_ehdr)) {
@@ -17,21 +17,25 @@ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
          ehdr->e_ident[3] == 'F';
 }
 
-const struct uapp_blob *uapp_hello_blob(void) {
-  g_hello_blob.start = _binary_build_user_hello_elf_start;
-  g_hello_blob.end = _binary_build_user_hello_elf_end;
-  g_hello_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_hello_blob.start;
-  g_hello_blob.size = (uint64_t)(uintptr_t)(g_hello_blob.end - g_hello_blob.start);
-  return &g_hello_blob;
+const struct uapp_blob *uapp_default_blob(void) {
+  g_default_blob.start = _binary_build_user_yielddemo_elf_start;
+  g_default_blob.end = _binary_build_user_yielddemo_elf_end;
+  g_default_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_default_blob.start;
+  g_default_blob.size = (uint64_t)(uintptr_t)(g_default_blob.end - g_default_blob.start);
+  return &g_default_blob;
+}
+
+const char *uapp_default_name(void) {
+  return "yielddemo";
 }
 
 void uapp_print_info(void) {
-  const struct uapp_blob *blob = uapp_hello_blob();
+  const struct uapp_blob *blob = uapp_default_blob();
   const struct elf64_ehdr *ehdr = blob->ehdr;
 
   log_printf("embedded user app:\n");
-  log_printf("  name=hello\n");
-  log_printf("  source=user/apps/hello.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
+  log_printf("  default name=%s\n", uapp_default_name());
+  log_printf("  source=user/apps/yielddemo.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
   log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
   log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
              (uint64_t)(uintptr_t)blob->start, (uint64_t)(uintptr_t)blob->end, blob->size);
@@ -47,5 +51,6 @@ void uapp_print_info(void) {
              (uint64_t)ehdr->e_phnum, (uint64_t)ehdr->e_shnum);
   log_printf("  expected entry=0x%lx future load_base=0x%lx future user_stack_top=0x%lx\n",
              ehdr->e_entry, (uint64_t)PAGING_USER_LOAD_BASE, (uint64_t)PAGING_USER_STACK_TOP);
-  log_printf("  stage boundary: this step only embeds and describes the ELF; it does not load or execute it yet\n");
+  log_printf("  loadtest default: stage 5.1 reuses the chapter-4 embedded ELF loader path and now points it at %s\n",
+             uapp_default_name());
 }

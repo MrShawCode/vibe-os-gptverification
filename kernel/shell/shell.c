@@ -37,6 +37,7 @@ static void cmd_simplememtest(struct shell_context *ctx);
 static void cmd_paging(struct shell_context *ctx);
 static void cmd_heaptest(struct shell_context *ctx);
 static void cmd_psmodel(struct shell_context *ctx);
+static void cmd_ps(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
 
@@ -52,9 +53,10 @@ static const struct shell_command g_commands[] = {
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
-    {"psmodel", "show the first-version process model summary", cmd_psmodel},
-    {"uappinfo", "show the embedded hello-world user ELF summary", cmd_uappinfo},
-    {"loadtest", "load the embedded hello-world ELF, switch to user mode, and return", cmd_loadtest},
+    {"psmodel", "show the cooperative process/scheduler model summary", cmd_psmodel},
+    {"ps", "show idle, kernel, and transient user execution entities", cmd_ps},
+    {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
+    {"loadtest", "load the embedded yielddemo ELF, cooperatively schedule it, and return", cmd_loadtest},
 };
 
 static void shell_prompt(void) {
@@ -136,6 +138,11 @@ static void cmd_heaptest(struct shell_context *ctx) {
 static void cmd_psmodel(struct shell_context *ctx) {
   (void)ctx;
   proc_print_model();
+}
+
+static void cmd_ps(struct shell_context *ctx) {
+  (void)ctx;
+  proc_print_ps();
 }
 
 static void cmd_uappinfo(struct shell_context *ctx) {

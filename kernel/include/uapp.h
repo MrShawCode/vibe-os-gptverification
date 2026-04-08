@@ -40,7 +40,8 @@ struct uapp_blob {
   uint64_t size;
 };
 
-const struct uapp_blob *uapp_hello_blob(void);
+const struct uapp_blob *uapp_default_blob(void);
+const char *uapp_default_name(void);
 void uapp_print_info(void);
 
 #endif

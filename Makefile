@@ -3,8 +3,9 @@ BUILD_DIR := build
 ELF := $(BUILD_DIR)/$(PROJECT).elf
 MAP := $(BUILD_DIR)/$(PROJECT).map
 USER_BUILD_DIR := $(BUILD_DIR)/user
-USER_ELF := $(USER_BUILD_DIR)/hello.elf
-USER_EMBED_OBJ := $(USER_BUILD_DIR)/hello_embed.o
+USER_APP := yielddemo
+USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
+USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
 
 CROSS ?= riscv64-linux-gnu-
 CC := $(CROSS)gcc
@@ -49,7 +50,7 @@ ASM_SRCS := \
 	kernel/proc/user_enter.S
 
 USER_C_SRCS := \
-	user/apps/hello.c \
+	user/apps/$(USER_APP).c \
 	user/lib/syscall.c \
 	user/lib/printf.c
 

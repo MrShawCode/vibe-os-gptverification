@@ -6,10 +6,17 @@
 #include "types.h"
 
 #define PROC_MAX_NAME 32
+#define PROC_PID_IDLE 0UL
 #define PROC_PID_MIN 1UL
 #define PROC_PID_MAX 4095UL
 #define PROC_MODEL_USER_STACK_TOP  PAGING_USER_STACK_TOP
 #define PROC_MODEL_USER_STACK_SIZE (16UL * 1024UL)
+
+enum proc_flag_bits {
+  PROC_FLAG_IDLE = 1UL << 0,
+  PROC_FLAG_KERNEL = 1UL << 1,
+  PROC_FLAG_USER = 1UL << 2
+};
 
 struct proc_context_seed {
   uint64_t entry_pc;
@@ -50,12 +57,14 @@ struct proc_model_info {
   uint64_t next_pid;
   uint64_t current_pid;
   uint64_t init_pid;
+  uint64_t idle_pid;
   enum proc_state current_state;
   int has_real_user_process;
 };
 
 void proc_init(void);
 void proc_print_model(void);
+void proc_print_ps(void);
 int proc_run_loadtest(void);
 int proc_handle_user_trap(struct trap_frame *frame);
 const struct process *proc_current(void);

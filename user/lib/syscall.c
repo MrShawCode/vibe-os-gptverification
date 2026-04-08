@@ -22,3 +22,7 @@ void user_exit(int code) {
   for (;;) {
   }
 }
+
+void user_yield(void) {
+  (void)user_syscall3(USER_SYS_YIELD, 0, 0, 0);
+}

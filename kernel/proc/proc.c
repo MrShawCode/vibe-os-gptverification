@@ -13,6 +13,7 @@
 #define PROC_KERNEL_STACK_SIZE (16UL * 1024UL)
 #define PROC_SYSCALL_WRITE 1UL
 #define PROC_SYSCALL_EXIT  2UL
+#define PROC_SYSCALL_YIELD 3UL
 #define ELF_PF_X 1UL
 #define ELF_PF_R 4UL
 
@@ -27,11 +28,20 @@ struct loadtest_result {
   uint64_t load_base;
   uint64_t load_end;
   uint64_t bytes_written;
+  uint64_t yield_count;
+  uint64_t scheduler_passes;
   int exit_code;
   int did_switch;
   int completed;
 };
 
+enum proc_run_event {
+  PROC_RUN_NONE = 0,
+  PROC_RUN_YIELDED,
+  PROC_RUN_EXITED
+};
+
+static struct process g_idle_proc;
 static struct process g_boot_proc;
 static struct process g_user_proc;
 static struct proc_model_info g_proc_model;
@@ -39,6 +49,7 @@ static struct process *g_current;
 static struct trap_frame g_user_frame;
 static struct trap_frame g_kernel_resume_frame;
 static struct loadtest_result g_loadtest_result;
+static enum proc_run_event g_run_event;
 static int g_user_trap_active;
 
 static void proc_copy_name(char *dst, const char *src) {
@@ -67,6 +78,23 @@ static const char *proc_state_name(enum proc_state state) {
     default:
       return "unknown";
   }
+}
+
+static const char *proc_role_name(const struct process *proc) {
+  if ((proc->flags & PROC_FLAG_IDLE) != 0) {
+    return "idle";
+  }
+  if ((proc->flags & PROC_FLAG_USER) != 0) {
+    return "user";
+  }
+  return "kernel";
+}
+
+static void proc_set_current(struct process *proc, enum proc_state state) {
+  g_current = proc;
+  proc->state = state;
+  g_proc_model.current_pid = proc->pid;
+  g_proc_model.current_state = proc->state;
 }
 
 static void proc_user_access_begin(void) {
@@ -132,8 +160,18 @@ static int proc_validate_uapp(const struct uapp_blob *blob) {
          blob->ehdr->e_ident[3] == 'F';
 }
 
+static void proc_print_one(const struct process *proc) {
+  log_printf("  pid=%lu role=%s name=%s state=%s flags=0x%lx satp_root=0x%lx\n",
+             proc->pid,
+             proc_role_name(proc),
+             proc->name[0] != '\0' ? proc->name : "(empty)",
+             proc_state_name(proc->state),
+             proc->flags,
+             proc->page_table_root);
+}
+
 static int proc_prepare_user_process(void) {
-  const struct uapp_blob *blob = uapp_hello_blob();
+  const struct uapp_blob *blob = uapp_default_blob();
   const struct elf64_ehdr *ehdr = blob->ehdr;
   const struct elf64_phdr *phdrs;
   uint64_t i;
@@ -163,7 +201,7 @@ static int proc_prepare_user_process(void) {
 
   g_user_proc.pid = g_proc_model.next_pid++;
   g_user_proc.state = PROC_READY;
-  proc_copy_name(g_user_proc.name, "hello");
+  proc_copy_name(g_user_proc.name, uapp_default_name());
   g_user_proc.page_table_root = paging_get_info()->root_pt_pa;
   g_user_proc.kernel_stack_base = kernel_stack_base;
   g_user_proc.kernel_stack_top = g_user_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
@@ -172,6 +210,7 @@ static int proc_prepare_user_process(void) {
   g_user_proc.image.user_stack_limit = PROC_MODEL_USER_STACK_TOP - PROC_MODEL_USER_STACK_SIZE;
   g_user_proc.image.load_base = PAGING_USER_LOAD_BASE;
   g_user_proc.image.has_user_image = 1;
+  g_user_proc.flags = PROC_FLAG_USER;
 
   g_loadtest_result.entry = ehdr->e_entry;
   g_loadtest_result.user_stack_top = g_user_proc.image.user_stack_top;
@@ -236,21 +275,35 @@ static int proc_prepare_user_process(void) {
   g_user_frame.sepc = ehdr->e_entry;
   g_user_frame.sstatus = (csr_read_sstatus() | SSTATUS_SPIE) & ~SSTATUS_SPP;
 
+  g_proc_model.has_real_user_process = 1;
+  g_run_event = PROC_RUN_NONE;
   return MYV_EOK;
 }
 
 void proc_init(void) {
+  void *idle_stack;
   void *kernel_stack;
 
+  memset(&g_idle_proc, 0, sizeof(g_idle_proc));
   memset(&g_boot_proc, 0, sizeof(g_boot_proc));
   memset(&g_user_proc, 0, sizeof(g_user_proc));
   memset(&g_proc_model, 0, sizeof(g_proc_model));
   memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
 
+  idle_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
   kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
-  if (kernel_stack == 0) {
+  if (idle_stack == 0 || kernel_stack == 0) {
     log_printf("proc init: kernel stack allocation failed, keeping null stack seed\n");
   }
+
+  g_idle_proc.pid = PROC_PID_IDLE;
+  g_idle_proc.state = PROC_READY;
+  proc_copy_name(g_idle_proc.name, "idle");
+  g_idle_proc.page_table_root = paging_get_info()->root_pt_pa;
+  g_idle_proc.kernel_stack_base = (uint64_t)(uintptr_t)idle_stack;
+  g_idle_proc.kernel_stack_top = g_idle_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
+  g_idle_proc.seed.kernel_sp_top = g_idle_proc.kernel_stack_top;
+  g_idle_proc.flags = PROC_FLAG_IDLE | PROC_FLAG_KERNEL;
 
   g_boot_proc.pid = PROC_PID_MIN;
   g_boot_proc.state = PROC_RUNNING;
@@ -266,38 +319,52 @@ void proc_init(void) {
   g_boot_proc.image.user_stack_top = PROC_MODEL_USER_STACK_TOP;
   g_boot_proc.image.user_stack_limit = PROC_MODEL_USER_STACK_TOP - PROC_MODEL_USER_STACK_SIZE;
   g_boot_proc.image.has_user_image = 0;
+  g_boot_proc.flags = PROC_FLAG_KERNEL;
 
-  g_current = &g_boot_proc;
+  proc_set_current(&g_boot_proc, PROC_RUNNING);
   g_proc_model.next_pid = PROC_PID_MIN + 1;
   g_proc_model.current_pid = g_boot_proc.pid;
   g_proc_model.init_pid = g_boot_proc.pid;
+  g_proc_model.idle_pid = g_idle_proc.pid;
   g_proc_model.current_state = g_boot_proc.state;
   g_proc_model.has_real_user_process = 0;
   g_user_trap_active = 0;
+  g_run_event = PROC_RUN_NONE;
 
-  log_printf("proc init: bootstrap task pid=%lu name=%s model=single-address-space placeholder user-image=%s\n",
-             g_boot_proc.pid, g_boot_proc.name,
-             g_boot_proc.image.has_user_image ? "yes" : "no");
+  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=%s\n",
+             g_boot_proc.pid,
+             g_boot_proc.name,
+             g_idle_proc.pid,
+             "yes");
 }
 
 void proc_print_model(void) {
   log_printf("process model:\n");
   log_printf("  pcb fields: pid state name seed{pc,ksp,usp} image{load,size,ustack} satp_root kstack flags\n");
   log_printf("  states: unused -> embryo -> ready -> running -> blocked -> zombie\n");
-  log_printf("  pid allocation: monotonic from %lu, reserved bootstrap pid=%lu, no recycle in this teaching stage\n",
-             (uint64_t)PROC_PID_MIN, g_proc_model.init_pid);
-  log_printf("  address-space model: one shared kernel address space today, per-process page table root kept as future hook\n");
-  log_printf("  kernel stack: dedicated per-process kernel stack, current bootstrap stack=[0x%lx,0x%lx)\n",
-             g_boot_proc.kernel_stack_base, g_boot_proc.kernel_stack_top);
-  log_printf("  user stack convention: reserved future user stack top=0x%lx limit=0x%lx\n",
-             g_boot_proc.image.user_stack_top, g_boot_proc.image.user_stack_limit);
-  log_printf("  program image convention: future user image load base=0x%lx, size tracked in PCB image descriptor\n",
-             g_boot_proc.image.load_base);
+  log_printf("  pid allocation: idle is reserved pid=%lu, normal allocation is monotonic from %lu\n",
+             (uint64_t)PROC_PID_IDLE, (uint64_t)PROC_PID_MIN);
+  log_printf("  execution entities today: idle kernel task, bootstrap shell task, and one transient embedded user task\n");
+  log_printf("  scheduler boundary: cooperative only; user code must call yield, there is no time-slice preemption yet\n");
+  log_printf("  loadtest default target: %s via the existing chapter-4 embedded ELF loader path\n",
+             uapp_default_name());
   log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
-             g_boot_proc.pid, g_boot_proc.name, proc_state_name(g_boot_proc.state));
-  log_printf("  runtime note: loadtest can instantiate one transient embedded user task and return to kernel\n");
-  log_printf("  deferred capabilities: no fork/exec/wait, no user-mode isolation, no scheduler queue yet\n");
-  log_printf("  extension path: later context switch saves/restores PCB seed, loader fills image descriptor, scheduler moves state\n");
+             g_current->pid, g_current->name, proc_state_name(g_current->state));
+  log_printf("  state transition sketch: shell running -> user ready/running -> yield returns to scheduler -> idle runs briefly -> user resumes -> exit -> zombie\n");
+}
+
+void proc_print_ps(void) {
+  log_printf("process table:\n");
+  proc_print_one(&g_idle_proc);
+  proc_print_one(&g_boot_proc);
+  if (g_user_proc.pid != 0 || (g_user_proc.flags & PROC_FLAG_USER) != 0) {
+    proc_print_one(&g_user_proc);
+  } else {
+    log_printf("  pid=- role=user name=%s state=%s flags=0x0 satp_root=0x0\n",
+               uapp_default_name(), "not-loaded");
+  }
+  log_printf("  current pid=%lu next_pid=%lu loader_default=%s\n",
+             g_proc_model.current_pid, g_proc_model.next_pid, uapp_default_name());
 }
 
 int proc_run_loadtest(void) {
@@ -308,36 +375,62 @@ int proc_run_loadtest(void) {
     return rc;
   }
 
-  g_user_proc.state = PROC_RUNNING;
-  g_current = &g_user_proc;
-  g_proc_model.current_pid = g_user_proc.pid;
-  g_proc_model.current_state = g_user_proc.state;
-  g_proc_model.has_real_user_process = 1;
+  g_boot_proc.state = PROC_BLOCKED;
   g_user_trap_active = 1;
 
-  log_printf("loadtest: embedded loader found hello ELF and built a minimal user context\n");
+  log_printf("loadtest: embedded loader reused for default target %s\n", uapp_default_name());
   log_printf("loadtest: entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
              g_loadtest_result.entry,
              g_loadtest_result.user_stack_limit,
              g_loadtest_result.user_stack_top,
              g_loadtest_result.load_base,
              g_loadtest_result.load_end);
-  log_printf("loadtest: switching kernel -> user now\n");
+  log_printf("loadtest: initial scheduler snapshot before first user switch\n");
+  proc_print_ps();
 
-  proc_enter_user(&g_user_frame, &g_kernel_resume_frame, g_user_proc.kernel_stack_top);
+  while (!g_loadtest_result.completed) {
+    proc_set_current(&g_user_proc, PROC_RUNNING);
+    g_run_event = PROC_RUN_NONE;
+    proc_enter_user(&g_user_frame, &g_kernel_resume_frame, g_user_proc.kernel_stack_top);
+
+    if (g_run_event == PROC_RUN_YIELDED) {
+      ++g_loadtest_result.scheduler_passes;
+      proc_set_current(&g_idle_proc, PROC_RUNNING);
+      log_printf("scheduler: cooperative yield #%lu accepted from pid=%lu name=%s\n",
+                 g_loadtest_result.yield_count,
+                 g_user_proc.pid,
+                 g_user_proc.name);
+      log_printf("scheduler: idle pid=%lu runs this handoff while user task stays runnable\n",
+                 g_idle_proc.pid);
+      proc_print_ps();
+      g_idle_proc.state = PROC_READY;
+      continue;
+    }
+
+    if (g_run_event == PROC_RUN_EXITED) {
+      break;
+    }
+
+    log_printf("loadtest: unexpected kernel return without yield/exit event\n");
+    break;
+  }
 
   g_user_trap_active = 0;
-  g_current = &g_boot_proc;
-  g_boot_proc.state = PROC_RUNNING;
-  g_proc_model.current_pid = g_boot_proc.pid;
-  g_proc_model.current_state = g_boot_proc.state;
-  g_user_proc.state = PROC_ZOMBIE;
+  proc_set_current(&g_boot_proc, PROC_RUNNING);
+  g_idle_proc.state = PROC_READY;
+  if (!g_loadtest_result.completed) {
+    g_user_proc.state = PROC_BLOCKED;
+  }
 
-  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu switched=%s\n",
+  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu yields=%lu scheduler_passes=%lu switched=%s\n",
              (uint64_t)g_loadtest_result.exit_code,
              g_loadtest_result.bytes_written,
+             g_loadtest_result.yield_count,
+             g_loadtest_result.scheduler_passes,
              g_loadtest_result.did_switch ? "yes" : "no");
-  log_printf("loadtest: this loader path uses embedded kernel data only; later filesystem stages will replace that source\n");
+  log_printf("loadtest: final scheduler snapshot after user completion\n");
+  proc_print_ps();
+  log_printf("loadtest: this stage keeps one cooperative embedded user task; later scheduler stages will generalize queues and policies\n");
   return MYV_EOK;
 }
 
@@ -374,10 +467,25 @@ int proc_handle_user_trap(struct trap_frame *frame) {
     return 1;
   }
 
+  if (syscall_nr == PROC_SYSCALL_YIELD) {
+    frame->sepc += 4;
+    frame->gpr[10] = 0;
+    g_user_frame = *frame;
+    g_user_proc.state = PROC_READY;
+    g_loadtest_result.yield_count += 1;
+    g_loadtest_result.did_switch = 1;
+    g_run_event = PROC_RUN_YIELDED;
+    *frame = g_kernel_resume_frame;
+    return 1;
+  }
+
   if (syscall_nr == PROC_SYSCALL_EXIT) {
+    frame->sepc += 4;
     g_loadtest_result.exit_code = (int)frame->gpr[10];
     g_loadtest_result.completed = 1;
     g_loadtest_result.did_switch = 1;
+    g_user_proc.state = PROC_ZOMBIE;
+    g_run_event = PROC_RUN_EXITED;
     *frame = g_kernel_resume_frame;
     return 1;
   }
