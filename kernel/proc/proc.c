@@ -29,7 +29,9 @@ struct loadtest_result {
   uint64_t load_end;
   uint64_t bytes_written;
   uint64_t yield_count;
+  uint64_t timeslice_count;
   uint64_t scheduler_passes;
+  uint64_t debug_prints;
   int exit_code;
   int did_switch;
   int completed;
@@ -38,6 +40,7 @@ struct loadtest_result {
 enum proc_run_event {
   PROC_RUN_NONE = 0,
   PROC_RUN_YIELDED,
+  PROC_RUN_TIMESLICE,
   PROC_RUN_EXITED
 };
 
@@ -168,6 +171,22 @@ static void proc_print_one(const struct process *proc) {
              proc_state_name(proc->state),
              proc->flags,
              proc->page_table_root);
+}
+
+static void proc_log_sched_event(const char *reason) {
+  if (g_loadtest_result.debug_prints >= PROC_SCHED_DEBUG_PRINT_LIMIT) {
+    return;
+  }
+
+  ++g_loadtest_result.debug_prints;
+  log_printf("scheduler: %s slice=%lu schedules=%lu current=%s(%lu) debug=%lu/%lu\n",
+             reason,
+             g_loadtest_result.timeslice_count,
+             g_loadtest_result.scheduler_passes,
+             g_current->name,
+             g_current->pid,
+             g_loadtest_result.debug_prints,
+             (uint64_t)PROC_SCHED_DEBUG_PRINT_LIMIT);
 }
 
 static int proc_prepare_user_process(void) {
@@ -331,26 +350,26 @@ void proc_init(void) {
   g_user_trap_active = 0;
   g_run_event = PROC_RUN_NONE;
 
-  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=%s\n",
+  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=yes rr_slice=%lu time-units (~100ms)\n",
              g_boot_proc.pid,
              g_boot_proc.name,
              g_idle_proc.pid,
-             "yes");
+             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
 }
 
 void proc_print_model(void) {
   log_printf("process model:\n");
-  log_printf("  pcb fields: pid state name seed{pc,ksp,usp} image{load,size,ustack} satp_root kstack flags\n");
-  log_printf("  states: unused -> embryo -> ready -> running -> blocked -> zombie\n");
-  log_printf("  pid allocation: idle is reserved pid=%lu, normal allocation is monotonic from %lu\n",
-             (uint64_t)PROC_PID_IDLE, (uint64_t)PROC_PID_MIN);
+  log_printf("  scheduler: round-robin on timer slices, slice_ticks=%lu slice_time_units=%lu (~100ms)\n",
+             (uint64_t)PROC_SCHED_TIMESLICE_TICKS,
+             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
+  log_printf("  idle role: not part of the normal runnable ring; it is selected only when no ordinary task can run\n");
+  log_printf("  trap context safe work: account tick, snapshot frame, mark current user task ready, request reschedule\n");
+  log_printf("  deferred to safe point: verbose logging, runnable selection summary, shell-visible reporting, future queue policies\n");
   log_printf("  execution entities today: idle kernel task, bootstrap shell task, and one transient embedded user task\n");
-  log_printf("  scheduler boundary: cooperative only; user code must call yield, there is no time-slice preemption yet\n");
   log_printf("  loadtest default target: %s via the existing chapter-4 embedded ELF loader path\n",
              uapp_default_name());
   log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
              g_current->pid, g_current->name, proc_state_name(g_current->state));
-  log_printf("  state transition sketch: shell running -> user ready/running -> yield returns to scheduler -> idle runs briefly -> user resumes -> exit -> zombie\n");
 }
 
 void proc_print_ps(void) {
@@ -365,6 +384,25 @@ void proc_print_ps(void) {
   }
   log_printf("  current pid=%lu next_pid=%lu loader_default=%s\n",
              g_proc_model.current_pid, g_proc_model.next_pid, uapp_default_name());
+}
+
+void proc_print_sched_info(void) {
+  log_printf("scheduler info:\n");
+  log_printf("  policy=round-robin source=supervisor-timer via SBI\n");
+  log_printf("  timeslice_ticks=%lu timeslice_time_units=%lu (~100ms)\n",
+             (uint64_t)PROC_SCHED_TIMESLICE_TICKS,
+             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
+  log_printf("  elapsed_slices=%lu schedule_decisions=%lu timer_preemptions=%lu voluntary_yields=%lu\n",
+             g_loadtest_result.timeslice_count,
+             g_loadtest_result.scheduler_passes,
+             g_loadtest_result.timeslice_count,
+             g_loadtest_result.yield_count);
+  log_printf("  debug_prints=%lu/%lu default_target=%s idle_pid=%lu current_pid=%lu\n",
+             g_loadtest_result.debug_prints,
+             (uint64_t)PROC_SCHED_DEBUG_PRINT_LIMIT,
+             uapp_default_name(),
+             g_idle_proc.pid,
+             g_proc_model.current_pid);
 }
 
 int proc_run_loadtest(void) {
@@ -385,6 +423,7 @@ int proc_run_loadtest(void) {
              g_loadtest_result.user_stack_top,
              g_loadtest_result.load_base,
              g_loadtest_result.load_end);
+  log_printf("loadtest: timer-driven round-robin is armed; this demo does not call yield voluntarily\n");
   log_printf("loadtest: initial scheduler snapshot before first user switch\n");
   proc_print_ps();
 
@@ -396,14 +435,20 @@ int proc_run_loadtest(void) {
     if (g_run_event == PROC_RUN_YIELDED) {
       ++g_loadtest_result.scheduler_passes;
       proc_set_current(&g_idle_proc, PROC_RUNNING);
-      log_printf("scheduler: cooperative yield #%lu accepted from pid=%lu name=%s\n",
-                 g_loadtest_result.yield_count,
-                 g_user_proc.pid,
-                 g_user_proc.name);
-      log_printf("scheduler: idle pid=%lu runs this handoff while user task stays runnable\n",
-                 g_idle_proc.pid);
-      proc_print_ps();
+      proc_log_sched_event("cooperative yield accepted; idle handoff observed");
       g_idle_proc.state = PROC_READY;
+      continue;
+    }
+
+    if (g_run_event == PROC_RUN_TIMESLICE) {
+      ++g_loadtest_result.scheduler_passes;
+      if (g_user_proc.state == PROC_READY) {
+        proc_log_sched_event("100ms timeslice expired; round-robin reselected current runnable user task");
+      } else {
+        proc_set_current(&g_idle_proc, PROC_RUNNING);
+        proc_log_sched_event("100ms timeslice expired; no normal runnable task so idle selected");
+        g_idle_proc.state = PROC_READY;
+      }
       continue;
     }
 
@@ -411,7 +456,7 @@ int proc_run_loadtest(void) {
       break;
     }
 
-    log_printf("loadtest: unexpected kernel return without yield/exit event\n");
+    log_printf("loadtest: unexpected kernel return without yield/exit/timeslice event\n");
     break;
   }
 
@@ -422,16 +467,36 @@ int proc_run_loadtest(void) {
     g_user_proc.state = PROC_BLOCKED;
   }
 
-  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu yields=%lu scheduler_passes=%lu switched=%s\n",
+  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu yields=%lu timeslices=%lu schedules=%lu switched=%s\n",
              (uint64_t)g_loadtest_result.exit_code,
              g_loadtest_result.bytes_written,
              g_loadtest_result.yield_count,
+             g_loadtest_result.timeslice_count,
              g_loadtest_result.scheduler_passes,
              g_loadtest_result.did_switch ? "yes" : "no");
   log_printf("loadtest: final scheduler snapshot after user completion\n");
   proc_print_ps();
-  log_printf("loadtest: this stage keeps one cooperative embedded user task; later scheduler stages will generalize queues and policies\n");
   return MYV_EOK;
+}
+
+int proc_handle_timer_interrupt(struct trap_frame *frame) {
+  if (!g_user_trap_active) {
+    return 0;
+  }
+  if (g_current != &g_user_proc) {
+    return 0;
+  }
+  if ((frame->sstatus & SSTATUS_SPP) != 0) {
+    return 0;
+  }
+
+  g_user_frame = *frame;
+  g_user_proc.state = PROC_READY;
+  g_loadtest_result.timeslice_count += 1;
+  g_loadtest_result.did_switch = 1;
+  g_run_event = PROC_RUN_TIMESLICE;
+  *frame = g_kernel_resume_frame;
+  return 1;
 }
 
 int proc_handle_user_trap(struct trap_frame *frame) {

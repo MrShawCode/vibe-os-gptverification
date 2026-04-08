@@ -81,6 +81,7 @@ void trap_dispatch(struct trap_frame *frame) {
   if (is_interrupt) {
     if (code == SCAUSE_SUPERVISOR_TIMER) {
       clock_handle_interrupt();
+      (void)proc_handle_timer_interrupt(frame);
       return;
     }
     if (code == SCAUSE_SUPERVISOR_EXTERNAL) {
@@ -122,7 +123,7 @@ void trap_print_info(void) {
   log_printf("supported synchronous exceptions:\n");
   log_printf("  illegal instruction, breakpoint, env call, page faults\n");
   log_printf("supported interrupt classes:\n");
-  log_printf("  supervisor timer interrupt -> clock layer\n");
+  log_printf("  supervisor timer interrupt -> clock layer -> scheduler preemption hook\n");
   log_printf("  supervisor external interrupt -> generic IRQ layer -> platform external controller\n");
   log_printf("current stage boundary:\n");
   log_printf("  OpenSBI handles M-mode and timer firmware call interface only\n");
