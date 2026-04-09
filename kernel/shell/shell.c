@@ -52,6 +52,8 @@ static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
 static void cmd_devplan(struct shell_context *ctx);
 static void cmd_netdev(struct shell_context *ctx);
+static void cmd_netinfo(struct shell_context *ctx);
+static void cmd_netstat(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -75,7 +77,9 @@ static const struct shell_command g_commands[] = {
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
     {"loadtest", "load /bin/pcdemo.elf from the filesystem and run the producer-consumer demo", cmd_loadtest},
     {"devplan", "show device layering, registry design, and module responsibility summary", cmd_devplan},
-    {"netdev", "show the registered virtio-net device object and init summary", cmd_netdev},
+    {"netdev", "show the registered virtio-net device object summary", cmd_netdev},
+    {"netinfo", "show MAC address, queue configuration, and virtio-net init summary", cmd_netinfo},
+    {"netstat", "show packet counters, error counters, and recent network interrupt summary", cmd_netstat},
 };
 
 static void shell_prompt(void) {
@@ -205,6 +209,16 @@ static void cmd_devplan(struct shell_context *ctx) {
 }
 
 static void cmd_netdev(struct shell_context *ctx) {
+  (void)ctx;
+  net_print_info();
+}
+
+static void cmd_netinfo(struct shell_context *ctx) {
+  (void)ctx;
+  net_print_info();
+}
+
+static void cmd_netstat(struct shell_context *ctx) {
   (void)ctx;
   net_print_status();
 }

@@ -20,7 +20,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
   console_init();
   log_init();
 
-  log_printf("MyVibeOS stage7.1 booting via OpenSBI console\n");
+  log_printf("MyVibeOS stage7.2 booting via OpenSBI console\n");
   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
 
@@ -31,11 +31,11 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
   heap_init();
   blk_init();
   devmgr_init();
+  irq_init();
   net_init();
   fat_init();
   vfs_init();
   proc_init();
-  irq_init();
   clock_init();
   irq_enable_cpu();
 

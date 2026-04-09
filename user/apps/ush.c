@@ -96,8 +96,8 @@ static void ush_prompt(void) {
 }
 
 static void ush_help(void) {
-  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev halt exit\n");
-  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and netdev is inspect-only\n");
+  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat halt exit\n");
+  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and netinfo/netstat exercise the minimal virtio-net path\n");
 }
 
 int main(void) {
@@ -185,6 +185,14 @@ int main(void) {
       }
       if (ush_streq(cmd, "netdev")) {
         (void)user_netdev();
+        continue;
+      }
+      if (ush_streq(cmd, "netinfo")) {
+        (void)user_netinfo();
+        continue;
+      }
+      if (ush_streq(cmd, "netstat")) {
+        (void)user_netstat();
         continue;
       }
       if (ush_streq(cmd, "halt")) {

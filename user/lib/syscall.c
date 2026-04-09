@@ -108,3 +108,11 @@ int user_devplan(void) {
 int user_netdev(void) {
   return (int)user_syscall3(USER_SYS_NETDEV, 0, 0, 0);
 }
+
+int user_netinfo(void) {
+  return (int)user_syscall3(USER_SYS_NETINFO, 0, 0, 0);
+}
+
+int user_netstat(void) {
+  return (int)user_syscall3(USER_SYS_NETSTAT, 0, 0, 0);
+}

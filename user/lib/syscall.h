@@ -25,6 +25,8 @@
 #define USER_SYS_SHUTDOWN 20UL
 #define USER_SYS_DEVPLAN 21UL
 #define USER_SYS_NETDEV 22UL
+#define USER_SYS_NETINFO 23UL
+#define USER_SYS_NETSTAT 24UL
 
 #define USER_SLEEP_TICKS_PER_SECOND 10UL
 
@@ -52,6 +54,8 @@ int user_fsck(void);
 void user_shutdown(void);
 int user_devplan(void);
 int user_netdev(void);
+int user_netinfo(void);
+int user_netstat(void);
 int printf(const char *fmt, ...);
 
 #endif
