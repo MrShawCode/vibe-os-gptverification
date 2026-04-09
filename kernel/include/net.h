@@ -50,6 +50,8 @@ struct net_device_info {
 void net_init(void);
 void net_print_info(void);
 void net_print_status(void);
+void net_print_diag(void);
+void net_print_future(void);
 int net_configure_ipv4(const char *ifname, const char *ipv4, const char *netmask);
 int net_ping(const char *dest_ipv4, uint32_t count);
 const struct net_device_info *net_primary_info(void);

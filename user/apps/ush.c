@@ -136,8 +136,8 @@ static void ush_prompt(void) {
 }
 
 static void ush_help(void) {
-  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat ipconfig ping halt exit\n");
-  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and ipconfig/ping drive the minimal ARP+IPv4+ICMP path\n");
+  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat ipconfig ping devdiag netfuture halt exit\n");
+  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and devdiag/netfuture summarize diagnostics and future boundaries\n");
 }
 
 int main(void) {
@@ -260,6 +260,14 @@ int main(void) {
           continue;
         }
         (void)user_ping(dest, count);
+        continue;
+      }
+      if (ush_streq(cmd, "devdiag")) {
+        (void)user_devdiag();
+        continue;
+      }
+      if (ush_streq(cmd, "netfuture")) {
+        (void)user_netfuture();
         continue;
       }
       if (ush_streq(cmd, "halt")) {

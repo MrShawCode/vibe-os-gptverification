@@ -7,11 +7,8 @@
 #include "error.h"
 #include "irq.h"
 #include "log.h"
+#include "platform_virt.h"
 #include "string.h"
-
-#define VIRTIO_MMIO_FIRST_BASE 0x10001000UL
-#define VIRTIO_MMIO_STEP 0x1000UL
-#define VIRTIO_MMIO_SLOT_COUNT 8UL
 
 #define VIRTIO_MAGIC_VALUE 0x74726976UL
 #define VIRTIO_VERSION_1 1UL
@@ -318,8 +315,8 @@ static void net_format_ipv4(char *dst, size_t cap, const uint8_t ip[4]) {
 static uint64_t net_probe_slot_base(uint32_t *out_version, uint32_t *out_slot) {
   uint32_t slot;
 
-  for (slot = 0; slot < (uint32_t)VIRTIO_MMIO_SLOT_COUNT; ++slot) {
-    uint64_t base = VIRTIO_MMIO_FIRST_BASE + (uint64_t)slot * VIRTIO_MMIO_STEP;
+  for (slot = 0; slot < (uint32_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT; ++slot) {
+    uint64_t base = qemu_virt_virtio_slot_base(slot);
     uint32_t magic = net_mmio_read32(base, VIRTIO_MMIO_MAGIC_VALUE);
     uint32_t version = net_mmio_read32(base, VIRTIO_MMIO_VERSION);
     uint32_t device_id = net_mmio_read32(base, VIRTIO_MMIO_DEVICE_ID);
@@ -859,7 +856,7 @@ void net_init(void) {
   g_net0.transport_version = version;
   g_net0.slot_index = slot;
   g_net0.mmio_base = base;
-  g_net0.irq_line = (uint64_t)slot + 1UL;
+  g_net0.irq_line = qemu_virt_virtio_irq_line(slot);
   net_copy(g_net0.ifname, sizeof(g_net0.ifname), "eth0");
   net_copy(g_net0.device_name, sizeof(g_net0.device_name), "virtio-net0");
   net_copy(g_net0.device_type, sizeof(g_net0.device_type), "virtio-net");
@@ -1017,6 +1014,29 @@ void net_print_status(void) {
              g_net0.last_ping_target,
              g_net0.last_ping_seq,
              g_net0.last_ping_ok ? "yes" : "no");
+}
+
+void net_print_diag(void) {
+  log_printf("network diagnostic summary:\n");
+  net_print_info();
+  net_print_status();
+  log_printf("  fault summary: last_event=%s last_irq=0x%lx tx_errors=%lu rx_errors=%lu\n",
+             g_net0.last_stack_event,
+             g_net0.last_irq_status,
+             g_net0.tx_errors,
+             g_net0.rx_errors);
+  log_printf("  boundary: driver owns virtqueue/MMIO/IRQ, stack owns ARP/IPv4/ICMP state, user space reaches it only via shell/syscalls\n");
+}
+
+void net_print_future(void) {
+  log_printf("network future plan:\n");
+  log_printf("  TCP: needs connection state tables, retransmit timers, sequence-space bookkeeping, and socket-like endpoints\n");
+  log_printf("  DHCP: needs lease state, option parsing, timer wheel integration, and interface reconfiguration hooks\n");
+  log_printf("  DNS: needs UDP request/reply path, resolver cache, retry policy, and user-facing name lookup abstraction\n");
+  log_printf("  multi-NIC: replace global net0 state with per-interface objects, routing choice, and per-queue diagnostics\n");
+  log_printf("  loopback: add a software-only iface that shares packet buffers and diagnostics with the same stack entry points\n");
+  log_printf("  packet buffers: graduate from one tx page + rx pages to owned packet buffers with lifecycle/accounting metadata\n");
+  log_printf("  fault model: add structured last_fault stage/code/detail fields so diagnostics do not depend only on log text\n");
 }
 
 int net_configure_ipv4(const char *ifname, const char *ipv4, const char *netmask) {

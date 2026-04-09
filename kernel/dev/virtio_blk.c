@@ -2,11 +2,8 @@
 #include "error.h"
 #include "log.h"
 #include "mm.h"
+#include "platform_virt.h"
 #include "string.h"
-
-#define VIRTIO_MMIO_FIRST_BASE 0x10001000UL
-#define VIRTIO_MMIO_STEP 0x1000UL
-#define VIRTIO_MMIO_SLOT_COUNT 8UL
 
 #define VIRTIO_MAGIC_VALUE 0x74726976UL
 #define VIRTIO_VERSION_1 1UL
@@ -134,8 +131,8 @@ static void blk_mark_failed(int code) {
 static uint64_t blk_probe_slot_base(uint32_t *out_version, uint32_t *out_slot) {
   uint32_t slot;
 
-  for (slot = 0; slot < (uint32_t)VIRTIO_MMIO_SLOT_COUNT; ++slot) {
-    uint64_t base = VIRTIO_MMIO_FIRST_BASE + (uint64_t)slot * VIRTIO_MMIO_STEP;
+  for (slot = 0; slot < (uint32_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT; ++slot) {
+    uint64_t base = qemu_virt_virtio_slot_base(slot);
     uint32_t magic = blk_mmio_read32(base, VIRTIO_MMIO_MAGIC_VALUE);
     uint32_t version = blk_mmio_read32(base, VIRTIO_MMIO_VERSION);
     uint32_t device_id = blk_mmio_read32(base, VIRTIO_MMIO_DEVICE_ID);

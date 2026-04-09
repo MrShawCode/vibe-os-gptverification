@@ -33,6 +33,8 @@ void devmgr_init(void);
 int devmgr_register(const struct myv_device *device, struct myv_device **out_registered);
 void devmgr_print_plan(void);
 void devmgr_print_registry(void);
+void devmgr_print_diag(void);
+void devmgr_print_future(void);
 const struct device_registry_info *devmgr_get_info(void);
 
 #endif

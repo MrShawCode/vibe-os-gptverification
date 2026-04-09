@@ -54,6 +54,8 @@ static void cmd_devplan(struct shell_context *ctx);
 static void cmd_netdev(struct shell_context *ctx);
 static void cmd_netinfo(struct shell_context *ctx);
 static void cmd_netstat(struct shell_context *ctx);
+static void cmd_devdiag(struct shell_context *ctx);
+static void cmd_netfuture(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -80,6 +82,8 @@ static const struct shell_command g_commands[] = {
     {"netdev", "show the registered virtio-net device object summary", cmd_netdev},
     {"netinfo", "show MAC address, queue configuration, and virtio-net init summary", cmd_netinfo},
     {"netstat", "show packet counters, error counters, and recent network interrupt summary", cmd_netstat},
+    {"devdiag", "show unified device and network diagnostic summary", cmd_devdiag},
+    {"netfuture", "show future device/network abstraction and expansion plan", cmd_netfuture},
 };
 
 static void shell_prompt(void) {
@@ -221,6 +225,18 @@ static void cmd_netinfo(struct shell_context *ctx) {
 static void cmd_netstat(struct shell_context *ctx) {
   (void)ctx;
   net_print_status();
+}
+
+static void cmd_devdiag(struct shell_context *ctx) {
+  (void)ctx;
+  devmgr_print_diag();
+  net_print_diag();
+}
+
+static void cmd_netfuture(struct shell_context *ctx) {
+  (void)ctx;
+  devmgr_print_future();
+  net_print_future();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

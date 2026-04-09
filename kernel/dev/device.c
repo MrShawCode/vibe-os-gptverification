@@ -2,6 +2,7 @@
 
 #include "error.h"
 #include "log.h"
+#include "platform_virt.h"
 #include "string.h"
 
 static struct device_registry_info g_registry;
@@ -84,6 +85,39 @@ void devmgr_print_registry(void) {
                g_devices[i].mmio_base,
                g_devices[i].irq_line);
   }
+}
+
+void devmgr_print_diag(void) {
+  log_printf("device diagnostics:\n");
+  log_printf("  platform=qemu-riscv64-virt fixed-probe-window=[0x%lx,0x%lx) slots=%lu step=0x%lx\n",
+             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE,
+             (uint64_t)(QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE +
+                        QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT * QEMU_VIRT_VIRTIO_MMIO_STEP),
+             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT,
+             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_STEP);
+  log_printf("  plic layout: base=0x%lx enable=0x%lx claim=0x%lx threshold=0x%lx s_context=%lu\n",
+             (uint64_t)QEMU_VIRT_PLIC_BASE,
+             (uint64_t)QEMU_VIRT_PLIC_ENABLE_REG,
+             (uint64_t)QEMU_VIRT_PLIC_CLAIM_REG,
+             (uint64_t)QEMU_VIRT_PLIC_THRESHOLD_REG,
+             (uint64_t)QEMU_VIRT_PLIC_SMODE_CONTEXT);
+  log_printf("  registry: initialized=%s count=%lu net_count=%lu\n",
+             g_registry.initialized ? "yes" : "no",
+             (uint64_t)g_registry.count,
+             (uint64_t)g_registry.net_count);
+  devmgr_print_registry();
+}
+
+void devmgr_print_future(void) {
+  log_printf("device/net future plan:\n");
+  log_printf("  platform constants: keep qemu virt MMIO/IRQ/PLIC constants in one platform header instead of per-driver literals\n");
+  log_printf("  DTB parsing boundary: stage today still uses fixed qemu virt values, but parsed DTB results should flow into one platform descriptor object\n");
+  log_printf("  multi-device growth: registry must evolve from one fixed table into per-bus discovery results plus stable device ids\n");
+  log_printf("  multi-net growth: net stack needs an interface object per NIC with ifindex, flags, MTU, addresses, and queue bindings\n");
+  log_printf("  loopback growth: add a synthetic net device class that bypasses virtio but shares the same upper stack contract\n");
+  log_printf("  virtio growth: split common virtio transport helpers from blk/net frontends so future virtio-console/gpu/input can reuse them\n");
+  log_printf("  protocol growth: TCP/DHCP/DNS need packet buffer ownership, timers, retransmission state, routing, and socket/session abstractions\n");
+  log_printf("  fault reporting: move from printable summaries only to structured error/fault snapshots with last_error, fault_stage, and recovery policy\n");
 }
 
 const struct device_registry_info *devmgr_get_info(void) {

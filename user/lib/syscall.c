@@ -124,3 +124,11 @@ int user_ipconfig(const char *ifname, const char *ipv4, const char *netmask) {
 int user_ping(const char *dest_ipv4, unsigned long count) {
   return (int)user_syscall3(USER_SYS_PING, (unsigned long)dest_ipv4, count, 0);
 }
+
+int user_devdiag(void) {
+  return (int)user_syscall3(USER_SYS_DEVDIAG, 0, 0, 0);
+}
+
+int user_netfuture(void) {
+  return (int)user_syscall3(USER_SYS_NETFUTURE, 0, 0, 0);
+}
