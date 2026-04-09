@@ -91,13 +91,53 @@ static int ush_split(char *line, char **cmd, char **arg) {
   return 1;
 }
 
+static int ush_next_token(char **cursor, char **out) {
+  char *p = *cursor;
+
+  while (*p == ' ') {
+    ++p;
+  }
+  if (*p == '\0') {
+    *out = p;
+    *cursor = p;
+    return 0;
+  }
+  *out = p;
+  while (*p != '\0' && *p != ' ') {
+    ++p;
+  }
+  if (*p != '\0') {
+    *p++ = '\0';
+  }
+  *cursor = p;
+  return 1;
+}
+
+static int ush_parse_u32(const char *text, unsigned long *out) {
+  unsigned long value = 0;
+  unsigned long i = 0;
+
+  if (text[0] == '\0') {
+    return 0;
+  }
+  while (text[i] != '\0') {
+    if (text[i] < '0' || text[i] > '9') {
+      return 0;
+    }
+    value = value * 10UL + (unsigned long)(text[i] - '0');
+    ++i;
+  }
+  *out = value;
+  return 1;
+}
+
 static void ush_prompt(void) {
   printf("ush> ");
 }
 
 static void ush_help(void) {
-  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat halt exit\n");
-  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and netinfo/netstat exercise the minimal virtio-net path\n");
+  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat ipconfig ping halt exit\n");
+  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and ipconfig/ping drive the minimal ARP+IPv4+ICMP path\n");
 }
 
 int main(void) {
@@ -193,6 +233,33 @@ int main(void) {
       }
       if (ush_streq(cmd, "netstat")) {
         (void)user_netstat();
+        continue;
+      }
+      if (ush_streq(cmd, "ipconfig")) {
+        char *cursor = arg;
+        char *ifname;
+        char *ipv4;
+        char *netmask;
+        if (!ush_next_token(&cursor, &ifname) ||
+            !ush_next_token(&cursor, &ipv4) ||
+            !ush_next_token(&cursor, &netmask)) {
+          printf("usage: ipconfig <ifname> <ipv4> <netmask>\n");
+          continue;
+        }
+        (void)user_ipconfig(ifname, ipv4, netmask);
+        continue;
+      }
+      if (ush_streq(cmd, "ping")) {
+        char *cursor = arg;
+        char *dest;
+        char *count_text;
+        unsigned long count;
+        if (!ush_next_token(&cursor, &dest) || !ush_next_token(&cursor, &count_text) ||
+            !ush_parse_u32(count_text, &count)) {
+          printf("usage: ping <dest_ipv4> <count>\n");
+          continue;
+        }
+        (void)user_ping(dest, count);
         continue;
       }
       if (ush_streq(cmd, "halt")) {

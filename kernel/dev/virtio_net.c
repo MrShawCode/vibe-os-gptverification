@@ -63,6 +63,19 @@
 #define NET_SELFTEST_TARGET_IP 0x0a000202UL
 #define NET_SELFTEST_GUEST_IP 0x0a00020fUL
 #define NET_SELFTEST_SPIN 20000000UL
+#define NET_DEFAULT_GATEWAY_IP 0x0a000202UL
+#define NET_IPV4_VERSION_IHL 0x45U
+#define NET_ETHERTYPE_ARP 0x0806U
+#define NET_ETHERTYPE_IPV4 0x0800U
+#define NET_ARP_REQUEST 1U
+#define NET_ARP_REPLY 2U
+#define NET_ARP_HTYPE_ETHERNET 1U
+#define NET_ARP_PTYPE_IPV4 0x0800U
+#define NET_IPV4_PROTO_ICMP 1U
+#define NET_ICMP_ECHO_REPLY 0U
+#define NET_ICMP_ECHO_REQUEST 8U
+#define NET_PING_IDENTIFIER 0x4d59U
+#define NET_STACK_EVENT_CAP 32U
 
 #define VIRTQ_DESC_F_NEXT 1U
 #define VIRTQ_DESC_F_WRITE 2U
@@ -120,9 +133,29 @@ struct net_runtime {
   uint32_t selftest_successes;
 };
 
+struct net_stack_state {
+  uint8_t ipv4[4];
+  uint8_t netmask[4];
+  uint8_t gateway[4];
+  uint8_t arp_ip[4];
+  uint8_t arp_mac[6];
+  uint8_t pending_ping_ip[4];
+  uint16_t pending_ping_seq;
+  uint16_t last_ipv4_id;
+  int ipv4_configured;
+  int arp_valid;
+  int ping_waiting;
+  int ping_reply_ready;
+};
+
 static struct net_device_info g_net0;
 static struct myv_device *g_registered_device;
 static struct net_runtime g_net_runtime;
+static struct net_stack_state g_net_stack;
+
+static void net_handle_rx_frame(const uint8_t *frame, uint32_t len);
+static void net_service_queues(const char *source, uint32_t irq_status);
+static int net_tx_frame(const uint8_t *frame, uint32_t len);
 
 static uint32_t net_mmio_read32(uint64_t base, uint64_t offset) {
   volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)(base + offset);
@@ -160,6 +193,126 @@ static void net_copy(char *dst, size_t cap, const char *src) {
   if (cap != 0) {
     dst[i] = '\0';
   }
+}
+
+static void net_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
+  uint32_t i;
+  for (i = 0; i < len; ++i) {
+    dst[i] = src[i];
+  }
+}
+
+static int net_bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t len) {
+  uint32_t i;
+  for (i = 0; i < len; ++i) {
+    if (a[i] != b[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static uint16_t net_read_be16(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static void net_write_be16(uint8_t *p, uint16_t value) {
+  p[0] = (uint8_t)(value >> 8);
+  p[1] = (uint8_t)(value & 0xffU);
+}
+
+static uint32_t net_ipv4_pack(const uint8_t ip[4]) {
+  return ((uint32_t)ip[0] << 24) |
+         ((uint32_t)ip[1] << 16) |
+         ((uint32_t)ip[2] << 8) |
+         (uint32_t)ip[3];
+}
+
+static void net_ipv4_unpack(uint32_t value, uint8_t ip[4]) {
+  ip[0] = (uint8_t)(value >> 24);
+  ip[1] = (uint8_t)(value >> 16);
+  ip[2] = (uint8_t)(value >> 8);
+  ip[3] = (uint8_t)(value & 0xffU);
+}
+
+static int net_parse_ipv4_text(const char *text, uint8_t out[4]) {
+  uint32_t part = 0;
+  uint32_t count = 0;
+  size_t i = 0;
+
+  while (1) {
+    char ch = text[i];
+    if (ch >= '0' && ch <= '9') {
+      part = part * 10U + (uint32_t)(ch - '0');
+      if (part > 255U) {
+        return MYV_ERANGE;
+      }
+    } else if (ch == '.' || ch == '\0') {
+      if (count >= 4U) {
+        return MYV_ERANGE;
+      }
+      out[count++] = (uint8_t)part;
+      part = 0;
+      if (ch == '\0') {
+        break;
+      }
+    } else {
+      return MYV_EINVAL;
+    }
+    ++i;
+  }
+  return count == 4U ? MYV_EOK : MYV_EINVAL;
+}
+
+static uint16_t net_checksum16(const uint8_t *data, uint32_t len) {
+  uint32_t sum = 0;
+  uint32_t i;
+
+  for (i = 0; i + 1 < len; i += 2U) {
+    sum += ((uint32_t)data[i] << 8) | (uint32_t)data[i + 1U];
+  }
+  if ((len & 1U) != 0U) {
+    sum += (uint32_t)data[len - 1U] << 8;
+  }
+  while ((sum >> 16) != 0U) {
+    sum = (sum & 0xffffU) + (sum >> 16);
+  }
+  return (uint16_t)(~sum & 0xffffU);
+}
+
+static void net_set_stack_event(const char *event) {
+  net_copy(g_net0.last_stack_event, sizeof(g_net0.last_stack_event), event);
+}
+
+static void net_format_ipv4(char *dst, size_t cap, const uint8_t ip[4]) {
+  char digits[4];
+  size_t pos = 0;
+  uint32_t idx;
+
+  if (cap == 0) {
+    return;
+  }
+  for (idx = 0; idx < 4U; ++idx) {
+    uint32_t value = ip[idx];
+    uint32_t digit_count = 0;
+    if (idx != 0U && pos + 1U < cap) {
+      dst[pos++] = '.';
+    }
+    if (value == 0U) {
+      if (pos + 1U < cap) {
+        dst[pos++] = '0';
+      }
+      continue;
+    }
+    while (value != 0U && digit_count < sizeof(digits)) {
+      digits[digit_count++] = (char)('0' + (value % 10U));
+      value /= 10U;
+    }
+    while (digit_count != 0U && pos + 1U < cap) {
+      dst[pos++] = digits[--digit_count];
+    }
+  }
+  dst[pos] = '\0';
 }
 
 static uint64_t net_probe_slot_base(uint32_t *out_version, uint32_t *out_slot) {
@@ -315,6 +468,7 @@ static int net_process_rx_used(void) {
       g_net_runtime.last_rx_len = len - hdr_len;
       g_net0.rx_packets += 1;
       g_net0.rx_bytes += g_net_runtime.last_rx_len;
+      net_handle_rx_frame(frame, g_net_runtime.last_rx_len);
       got_frame = 1;
       if (g_net_runtime.last_rx_len >= 14U && frame[12] == 0x08U && frame[13] == 0x06U) {
         net_copy(g_net0.last_rx_summary, sizeof(g_net0.last_rx_summary), "arp");
@@ -337,6 +491,216 @@ static int net_process_rx_used(void) {
 static void net_process_tx_used(void) {
   while (g_net_runtime.txq.used->idx != g_net_runtime.txq.used_idx) {
     ++g_net_runtime.txq.used_idx;
+  }
+}
+
+static void net_build_eth_header(uint8_t *frame, const uint8_t dst[6], const uint8_t src[6], uint16_t ethertype) {
+  net_copy_bytes(frame, dst, 6U);
+  net_copy_bytes(frame + 6U, src, 6U);
+  net_write_be16(frame + 12U, ethertype);
+}
+
+static int net_poll_once(void) {
+  uint32_t irq_status = net_mmio_read32(g_net0.mmio_base, VIRTIO_MMIO_INTERRUPT_STATUS);
+  if (irq_status != 0U) {
+    net_ack_interrupt_status(irq_status);
+    net_service_queues("poll", irq_status);
+    return 1;
+  }
+  net_process_tx_used();
+  return net_process_rx_used();
+}
+
+static int net_wait_until(int (*predicate)(void), uint64_t spin_limit) {
+  uint64_t spin;
+  for (spin = 0; spin < spin_limit; ++spin) {
+    (void)net_poll_once();
+    if (predicate()) {
+      return MYV_EOK;
+    }
+  }
+  return MYV_EIO;
+}
+
+static int net_arp_cache_matches(const uint8_t ip[4]) {
+  return g_net_stack.arp_valid && net_bytes_equal(g_net_stack.arp_ip, ip, 4U);
+}
+
+static int net_ping_reply_ready(void) {
+  return g_net_stack.ping_reply_ready;
+}
+
+static int net_arp_resolved_for_pending(void) {
+  return net_arp_cache_matches(g_net_stack.pending_ping_ip);
+}
+
+static int net_target_is_local(const uint8_t target[4]) {
+  uint32_t target_bits;
+  uint32_t local_bits;
+  uint32_t mask_bits;
+
+  if (!g_net_stack.ipv4_configured) {
+    return 0;
+  }
+  target_bits = net_ipv4_pack(target);
+  local_bits = net_ipv4_pack(g_net_stack.ipv4);
+  mask_bits = net_ipv4_pack(g_net_stack.netmask);
+  return (target_bits & mask_bits) == (local_bits & mask_bits);
+}
+
+static void net_build_arp_frame(uint8_t *frame,
+                                uint16_t oper,
+                                const uint8_t dst_mac[6],
+                                const uint8_t target_mac[6],
+                                const uint8_t sender_ip[4],
+                                const uint8_t target_ip[4]) {
+  net_build_eth_header(frame, dst_mac, g_net0.mac, NET_ETHERTYPE_ARP);
+  net_write_be16(frame + 14U, NET_ARP_HTYPE_ETHERNET);
+  net_write_be16(frame + 16U, NET_ARP_PTYPE_IPV4);
+  frame[18] = 6U;
+  frame[19] = 4U;
+  net_write_be16(frame + 20U, oper);
+  net_copy_bytes(frame + 22U, g_net0.mac, 6U);
+  net_copy_bytes(frame + 28U, sender_ip, 4U);
+  net_copy_bytes(frame + 32U, target_mac, 6U);
+  net_copy_bytes(frame + 38U, target_ip, 4U);
+}
+
+static int net_send_arp_request(const uint8_t target_ip[4]) {
+  uint8_t broadcast_mac[6] = {0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
+  uint8_t empty_mac[6] = {0, 0, 0, 0, 0, 0};
+  uint8_t frame[60];
+
+  memset(frame, 0, sizeof(frame));
+  net_build_arp_frame(frame, NET_ARP_REQUEST, broadcast_mac, empty_mac, g_net_stack.ipv4, target_ip);
+  g_net0.arp_requests += 1;
+  net_set_stack_event("arp-request-sent");
+  return net_tx_frame(frame, (uint32_t)sizeof(frame));
+}
+
+static int net_send_ipv4_icmp_echo(const uint8_t target_ip[4], const uint8_t target_mac[6], uint16_t seq) {
+  uint8_t frame[64];
+  uint8_t *ipv4 = frame + 14U;
+  uint8_t *icmp = ipv4 + 20U;
+  uint16_t total_len = 28U;
+
+  memset(frame, 0, sizeof(frame));
+  net_build_eth_header(frame, target_mac, g_net0.mac, NET_ETHERTYPE_IPV4);
+  ipv4[0] = NET_IPV4_VERSION_IHL;
+  ipv4[1] = 0U;
+  net_write_be16(ipv4 + 2U, total_len);
+  g_net_stack.last_ipv4_id += 1U;
+  net_write_be16(ipv4 + 4U, g_net_stack.last_ipv4_id);
+  net_write_be16(ipv4 + 6U, 0U);
+  ipv4[8] = 64U;
+  ipv4[9] = NET_IPV4_PROTO_ICMP;
+  net_copy_bytes(ipv4 + 12U, g_net_stack.ipv4, 4U);
+  net_copy_bytes(ipv4 + 16U, target_ip, 4U);
+  net_write_be16(ipv4 + 10U, 0U);
+  net_write_be16(ipv4 + 10U, net_checksum16(ipv4, 20U));
+
+  icmp[0] = NET_ICMP_ECHO_REQUEST;
+  icmp[1] = 0U;
+  net_write_be16(icmp + 2U, 0U);
+  net_write_be16(icmp + 4U, NET_PING_IDENTIFIER);
+  net_write_be16(icmp + 6U, seq);
+  net_write_be16(icmp + 2U, net_checksum16(icmp, 8U));
+
+  g_net0.icmp_echo_tx += 1;
+  g_net0.last_ping_seq = seq;
+  g_net0.last_ping_ok = 0;
+  net_set_stack_event("icmp-echo-sent");
+  return net_tx_frame(frame, 14U + total_len);
+}
+
+static void net_handle_arp_frame(const uint8_t *frame, uint32_t len) {
+  uint16_t oper;
+  const uint8_t *sender_mac;
+  const uint8_t *sender_ip;
+  const uint8_t *target_ip;
+
+  if (len < 42U) {
+    return;
+  }
+  if (net_read_be16(frame + 14U) != NET_ARP_HTYPE_ETHERNET ||
+      net_read_be16(frame + 16U) != NET_ARP_PTYPE_IPV4 ||
+      frame[18] != 6U || frame[19] != 4U) {
+    return;
+  }
+  oper = net_read_be16(frame + 20U);
+  sender_mac = frame + 22U;
+  sender_ip = frame + 28U;
+  target_ip = frame + 38U;
+
+  if (oper == NET_ARP_REPLY) {
+    g_net0.arp_replies += 1;
+    net_copy_bytes(g_net_stack.arp_ip, sender_ip, 4U);
+    net_copy_bytes(g_net_stack.arp_mac, sender_mac, 6U);
+    net_copy_bytes(g_net0.arp_mac, sender_mac, 6U);
+    g_net_stack.arp_valid = 1;
+    g_net0.arp_valid = 1;
+    net_set_stack_event("arp-reply");
+  } else if (oper == NET_ARP_REQUEST &&
+             g_net_stack.ipv4_configured &&
+             net_bytes_equal(target_ip, g_net_stack.ipv4, 4U)) {
+    uint8_t reply[60];
+    memset(reply, 0, sizeof(reply));
+    net_build_arp_frame(reply, NET_ARP_REPLY, sender_mac, sender_mac, g_net_stack.ipv4, sender_ip);
+    (void)net_tx_frame(reply, (uint32_t)sizeof(reply));
+    net_set_stack_event("arp-reply-sent");
+  }
+}
+
+static void net_handle_ipv4_frame(const uint8_t *frame, uint32_t len) {
+  const uint8_t *ipv4 = frame + 14U;
+  const uint8_t *icmp;
+  uint32_t ihl;
+  uint16_t total_len;
+  uint16_t ident;
+  uint16_t seq;
+
+  if (len < 34U || !g_net_stack.ipv4_configured) {
+    return;
+  }
+  if ((ipv4[0] >> 4) != 4U || ipv4[9] != NET_IPV4_PROTO_ICMP) {
+    return;
+  }
+  ihl = (uint32_t)(ipv4[0] & 0x0fU) * 4U;
+  total_len = net_read_be16(ipv4 + 2U);
+  if (ihl < 20U || len < 14U + total_len || total_len < ihl + 8U) {
+    return;
+  }
+  if (!net_bytes_equal(ipv4 + 16U, g_net_stack.ipv4, 4U)) {
+    return;
+  }
+  icmp = ipv4 + ihl;
+  ident = net_read_be16(icmp + 4U);
+  seq = net_read_be16(icmp + 6U);
+  if (icmp[0] == NET_ICMP_ECHO_REPLY &&
+      ident == NET_PING_IDENTIFIER &&
+      g_net_stack.ping_waiting &&
+      net_bytes_equal(ipv4 + 12U, g_net_stack.pending_ping_ip, 4U)) {
+    g_net0.icmp_echo_rx += 1;
+    g_net_stack.ping_waiting = 0;
+    g_net_stack.ping_reply_ready = 1;
+    g_net0.last_ping_ok = 1;
+    g_net0.last_ping_seq = seq;
+    net_format_ipv4(g_net0.last_ping_target, sizeof(g_net0.last_ping_target), ipv4 + 12U);
+    net_set_stack_event("icmp-echo-reply");
+  }
+}
+
+static void net_handle_rx_frame(const uint8_t *frame, uint32_t len) {
+  uint16_t ethertype;
+
+  if (len < 14U) {
+    return;
+  }
+  ethertype = net_read_be16(frame + 12U);
+  if (ethertype == NET_ETHERTYPE_ARP) {
+    net_handle_arp_frame(frame, len);
+  } else if (ethertype == NET_ETHERTYPE_IPV4) {
+    net_handle_ipv4_frame(frame, len);
   }
 }
 
@@ -476,9 +840,14 @@ void net_init(void) {
   memset(&g_net0, 0, sizeof(g_net0));
   memset(&device, 0, sizeof(device));
   memset(&g_net_runtime, 0, sizeof(g_net_runtime));
+  memset(&g_net_stack, 0, sizeof(g_net_stack));
   g_registered_device = 0;
   net_copy(g_net0.last_irq_source, sizeof(g_net0.last_irq_source), "none");
   net_copy(g_net0.last_rx_summary, sizeof(g_net0.last_rx_summary), "none");
+  net_copy(g_net0.last_stack_event, sizeof(g_net0.last_stack_event), "idle");
+  net_copy(g_net0.last_ping_target, sizeof(g_net0.last_ping_target), "none");
+  net_ipv4_unpack(NET_DEFAULT_GATEWAY_IP, g_net_stack.gateway);
+  net_copy_bytes(g_net0.gateway, g_net_stack.gateway, 4U);
 
   base = net_probe_slot_base(&version, &slot);
   if (base == 0) {
@@ -590,14 +959,34 @@ void net_print_info(void) {
              (uint64_t)g_net0.tx_queue_size,
              (uint64_t)g_net0.features_accepted,
              (uint64_t)g_net0.transport_version);
+  log_printf("  ipv4 config: configured=%s addr=%lu.%lu.%lu.%lu netmask=%lu.%lu.%lu.%lu gateway=%lu.%lu.%lu.%lu\n",
+             g_net_stack.ipv4_configured ? "yes" : "no",
+             (uint64_t)g_net_stack.ipv4[0], (uint64_t)g_net_stack.ipv4[1],
+             (uint64_t)g_net_stack.ipv4[2], (uint64_t)g_net_stack.ipv4[3],
+             (uint64_t)g_net_stack.netmask[0], (uint64_t)g_net_stack.netmask[1],
+             (uint64_t)g_net_stack.netmask[2], (uint64_t)g_net_stack.netmask[3],
+             (uint64_t)g_net_stack.gateway[0], (uint64_t)g_net_stack.gateway[1],
+             (uint64_t)g_net_stack.gateway[2], (uint64_t)g_net_stack.gateway[3]);
+  log_printf("  arp cache: valid=%s ip=%lu.%lu.%lu.%lu mac=%lx:%lx:%lx:%lx:%lx:%lx\n",
+             g_net_stack.arp_valid ? "yes" : "no",
+             (uint64_t)g_net_stack.arp_ip[0], (uint64_t)g_net_stack.arp_ip[1],
+             (uint64_t)g_net_stack.arp_ip[2], (uint64_t)g_net_stack.arp_ip[3],
+             (uint64_t)g_net_stack.arp_mac[0], (uint64_t)g_net_stack.arp_mac[1],
+             (uint64_t)g_net_stack.arp_mac[2], (uint64_t)g_net_stack.arp_mac[3],
+             (uint64_t)g_net_stack.arp_mac[4], (uint64_t)g_net_stack.arp_mac[5]);
   log_printf("  transport: bus=virtio-mmio slot=%lu mmio=0x%lx irq=%lu\n",
              (uint64_t)g_net0.slot_index,
              g_net0.mmio_base,
              g_net0.irq_line);
+  log_printf("  stack: last_event=%s last_ping_target=%s last_ping_ok=%s\n",
+             g_net0.last_stack_event,
+             g_net0.last_ping_target,
+             g_net0.last_ping_ok ? "yes" : "no");
 }
 
 void net_print_status(void) {
-  if (!g_net0.selftest_ok && g_net0.driver_ready) {
+  if (!g_net0.selftest_ok && g_net0.driver_ready &&
+      !g_net_stack.ipv4_configured && g_net0.icmp_echo_tx == 0) {
     (void)net_run_selftest();
   }
   log_printf("network statistics:\n");
@@ -618,6 +1007,137 @@ void net_print_status(void) {
              g_net0.last_irq_status,
              g_net0.irq_count);
   log_printf("  last rx summary=%s\n", g_net0.last_rx_summary);
+  log_printf("  protocol: arp_requests=%lu arp_replies=%lu icmp_tx=%lu icmp_rx=%lu last_event=%s\n",
+             g_net0.arp_requests,
+             g_net0.arp_replies,
+             g_net0.icmp_echo_tx,
+             g_net0.icmp_echo_rx,
+             g_net0.last_stack_event);
+  log_printf("  last ping: target=%s seq=%lu ok=%s\n",
+             g_net0.last_ping_target,
+             g_net0.last_ping_seq,
+             g_net0.last_ping_ok ? "yes" : "no");
+}
+
+int net_configure_ipv4(const char *ifname, const char *ipv4, const char *netmask) {
+  uint8_t ip_bytes[4];
+  uint8_t mask_bytes[4];
+  int rc;
+
+  if (!g_net0.driver_ready) {
+    return MYV_ESTATE;
+  }
+  if (ifname == 0 || strcmp(ifname, g_net0.ifname) != 0) {
+    return MYV_ENODEV;
+  }
+  rc = net_parse_ipv4_text(ipv4, ip_bytes);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  rc = net_parse_ipv4_text(netmask, mask_bytes);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+
+  net_copy_bytes(g_net_stack.ipv4, ip_bytes, 4U);
+  net_copy_bytes(g_net_stack.netmask, mask_bytes, 4U);
+  net_copy_bytes(g_net0.ipv4, ip_bytes, 4U);
+  net_copy_bytes(g_net0.netmask, mask_bytes, 4U);
+  net_copy_bytes(g_net0.gateway, g_net_stack.gateway, 4U);
+  g_net_stack.ipv4_configured = 1;
+  g_net0.ipv4_configured = 1;
+  g_net_stack.arp_valid = 0;
+  g_net0.arp_valid = 0;
+  net_set_stack_event("ip-configured");
+
+  log_printf("ipconfig: if=%s mac=%lx:%lx:%lx:%lx:%lx:%lx ip=%lu.%lu.%lu.%lu mask=%lu.%lu.%lu.%lu link=%s gateway=%lu.%lu.%lu.%lu\n",
+             g_net0.ifname,
+             (uint64_t)g_net0.mac[0], (uint64_t)g_net0.mac[1], (uint64_t)g_net0.mac[2],
+             (uint64_t)g_net0.mac[3], (uint64_t)g_net0.mac[4], (uint64_t)g_net0.mac[5],
+             (uint64_t)g_net_stack.ipv4[0], (uint64_t)g_net_stack.ipv4[1],
+             (uint64_t)g_net_stack.ipv4[2], (uint64_t)g_net_stack.ipv4[3],
+             (uint64_t)g_net_stack.netmask[0], (uint64_t)g_net_stack.netmask[1],
+             (uint64_t)g_net_stack.netmask[2], (uint64_t)g_net_stack.netmask[3],
+             g_net0.link_up ? "up" : "down",
+             (uint64_t)g_net_stack.gateway[0], (uint64_t)g_net_stack.gateway[1],
+             (uint64_t)g_net_stack.gateway[2], (uint64_t)g_net_stack.gateway[3]);
+  return MYV_EOK;
+}
+
+int net_ping(const char *dest_ipv4, uint32_t count) {
+  uint8_t target[4];
+  uint8_t next_hop[4];
+  uint16_t seq;
+  uint32_t sent = 0;
+  uint32_t received = 0;
+  int rc;
+
+  if (!g_net0.driver_ready || !g_net_stack.ipv4_configured) {
+    return MYV_ESTATE;
+  }
+  rc = net_parse_ipv4_text(dest_ipv4, target);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  if (count == 0U) {
+    return MYV_EINVAL;
+  }
+
+  if (net_target_is_local(target)) {
+    net_copy_bytes(next_hop, target, 4U);
+  } else {
+    net_copy_bytes(next_hop, g_net_stack.gateway, 4U);
+  }
+
+  net_format_ipv4(g_net0.last_ping_target, sizeof(g_net0.last_ping_target), target);
+  net_copy_bytes(g_net_stack.pending_ping_ip, target, 4U);
+  g_net0.last_ping_ok = 0;
+
+  if (!net_arp_cache_matches(next_hop)) {
+    net_copy_bytes(g_net_stack.pending_ping_ip, next_hop, 4U);
+    rc = net_send_arp_request(next_hop);
+    if (rc != MYV_EOK) {
+      return rc;
+    }
+    rc = net_wait_until(net_arp_resolved_for_pending, NET_SELFTEST_SPIN);
+    if (rc != MYV_EOK) {
+      net_set_stack_event("arp-timeout");
+      log_printf("ping: arp resolve failed for %s\n", dest_ipv4);
+      return rc;
+    }
+  }
+
+  for (seq = 1U; seq <= count; ++seq) {
+    g_net_stack.ping_reply_ready = 0;
+    g_net_stack.ping_waiting = 1;
+    net_copy_bytes(g_net_stack.pending_ping_ip, target, 4U);
+    rc = net_send_ipv4_icmp_echo(target, g_net_stack.arp_mac, seq);
+    if (rc != MYV_EOK) {
+      g_net_stack.ping_waiting = 0;
+      break;
+    }
+    sent += 1U;
+    rc = net_wait_until(net_ping_reply_ready, NET_SELFTEST_SPIN);
+    if (rc == MYV_EOK) {
+      received += 1U;
+      log_printf("ping: reply from %s seq=%lu ttl=64\n", dest_ipv4, (uint64_t)seq);
+    } else {
+      g_net_stack.ping_waiting = 0;
+      net_set_stack_event("icmp-timeout");
+      log_printf("ping: timeout waiting for %s seq=%lu\n", dest_ipv4, (uint64_t)seq);
+    }
+  }
+
+  g_net0.last_ping_ok = sent != 0U && sent == received;
+  log_printf("ping summary: target=%s sent=%lu received=%lu arp_ok=%s icmp_rx=%lu driver_packets_tx=%lu driver_packets_rx=%lu\n",
+             dest_ipv4,
+             (uint64_t)sent,
+             (uint64_t)received,
+             g_net_stack.arp_valid ? "yes" : "no",
+             g_net0.icmp_echo_rx,
+             g_net0.tx_packets,
+             g_net0.rx_packets);
+  return received != 0U ? MYV_EOK : MYV_EIO;
 }
 
 const struct net_device_info *net_primary_info(void) {

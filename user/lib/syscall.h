@@ -27,6 +27,8 @@
 #define USER_SYS_NETDEV 22UL
 #define USER_SYS_NETINFO 23UL
 #define USER_SYS_NETSTAT 24UL
+#define USER_SYS_IPCONFIG 25UL
+#define USER_SYS_PING 26UL
 
 #define USER_SLEEP_TICKS_PER_SECOND 10UL
 
@@ -56,6 +58,8 @@ int user_devplan(void);
 int user_netdev(void);
 int user_netinfo(void);
 int user_netstat(void);
+int user_ipconfig(const char *ifname, const char *ipv4, const char *netmask);
+int user_ping(const char *dest_ipv4, unsigned long count);
 int printf(const char *fmt, ...);
 
 #endif

@@ -44,6 +44,8 @@
 #define PROC_SYSCALL_NETDEV 22UL
 #define PROC_SYSCALL_NETINFO 23UL
 #define PROC_SYSCALL_NETSTAT 24UL
+#define PROC_SYSCALL_IPCONFIG 25UL
+#define PROC_SYSCALL_PING 26UL
 
 #define ELF_PF_X 1UL
 #define ELF_PF_R 4UL
@@ -747,7 +749,7 @@ void proc_init(void) {
 void proc_print_model(void) {
   log_printf("process model:\n");
   log_printf("  boot path: blk -> devmgr -> virtio-net register -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
-  log_printf("  shell model: builtins ls/cat/run/fsck/devplan/netdev/netinfo/netstat/halt; kernel shell remains fallback-only\n");
+  log_printf("  shell model: builtins ls/cat/run/fsck/devplan/netdev/netinfo/netstat/ipconfig/ping/halt; kernel shell remains fallback-only\n");
   log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
              g_current->pid, g_current->name, proc_state_name(g_current->state));
 }
@@ -1226,6 +1228,35 @@ int proc_handle_user_trap(struct trap_frame *frame) {
     frame->sepc += 4;
     net_print_status();
     frame->gpr[10] = 0;
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_IPCONFIG) {
+    char ifname[PROC_PATH_CAP];
+    char ipv4[PROC_PATH_CAP];
+    char netmask[PROC_PATH_CAP];
+    int rc_ifname = proc_copy_user_string(frame->gpr[10], ifname, sizeof(ifname));
+    int rc_ipv4 = proc_copy_user_string(frame->gpr[11], ipv4, sizeof(ipv4));
+    int rc_netmask = proc_copy_user_string(frame->gpr[12], netmask, sizeof(netmask));
+    frame->sepc += 4;
+    if (rc_ifname != MYV_EOK || rc_ipv4 != MYV_EOK || rc_netmask != MYV_EOK) {
+      frame->gpr[10] = (uint64_t)-1;
+      return 1;
+    }
+    frame->gpr[10] = (uint64_t)net_configure_ipv4(ifname, ipv4, netmask);
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_PING) {
+    char dest[PROC_PATH_CAP];
+    int rc = proc_copy_user_string(frame->gpr[10], dest, sizeof(dest));
+    uint32_t count = (uint32_t)frame->gpr[11];
+    frame->sepc += 4;
+    if (rc != MYV_EOK) {
+      frame->gpr[10] = (uint64_t)-1;
+      return 1;
+    }
+    frame->gpr[10] = (uint64_t)net_ping(dest, count);
     return 1;
   }
 

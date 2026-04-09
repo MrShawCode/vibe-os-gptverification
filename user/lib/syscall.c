@@ -116,3 +116,11 @@ int user_netinfo(void) {
 int user_netstat(void) {
   return (int)user_syscall3(USER_SYS_NETSTAT, 0, 0, 0);
 }
+
+int user_ipconfig(const char *ifname, const char *ipv4, const char *netmask) {
+  return (int)user_syscall3(USER_SYS_IPCONFIG, (unsigned long)ifname, (unsigned long)ipv4, (unsigned long)netmask);
+}
+
+int user_ping(const char *dest_ipv4, unsigned long count) {
+  return (int)user_syscall3(USER_SYS_PING, (unsigned long)dest_ipv4, count, 0);
+}
