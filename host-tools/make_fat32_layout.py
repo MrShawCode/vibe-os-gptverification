@@ -12,15 +12,6 @@ SECTORS_PER_FAT = 1024
 ROOT_CLUSTER = 2
 LABEL = b"MYVIBEOS   "
 
-CLUSTER_BIN = 3
-CLUSTER_ETC = 4
-CLUSTER_TMP = 5
-CLUSTER_MOTD = 6
-CLUSTER_README = 7
-
-MOTD = b"MyVibeOS FAT32 demo volume."
-README = b"/bin is reserved for later user programs."
-
 
 def put_le16(buf, offset, value):
     buf[offset:offset + 2] = struct.pack("<H", value)
@@ -49,10 +40,7 @@ def dirent(name, attr, cluster, size):
 
 def dot_entry(name, cluster):
     entry = bytearray(32)
-    if name == '.':
-        entry[0:11] = b'.          '
-    else:
-        entry[0:11] = b'..         '
+    entry[0:11] = b'.          ' if name == '.' else b'..         '
     entry[11] = 0x10
     put_le16(entry, 20, (cluster >> 16) & 0xffff)
     put_le16(entry, 26, cluster & 0xffff)
@@ -72,10 +60,94 @@ def write_cluster(f, cluster, data):
     write_sector(f, lba, data)
 
 
-def main(path):
-    size = os.path.getsize(path)
+def split_clusters(data, cluster_size):
+    return [data[i:i + cluster_size] for i in range(0, len(data), cluster_size)] or [b'']
+
+
+def allocate_chain(fat_entries, count):
+    start = len(fat_entries)
+    for _ in range(count):
+        fat_entries.append(0)
+    for idx in range(start, start + count - 1):
+        fat_entries[idx] = idx + 1
+    fat_entries[start + count - 1] = 0x0FFFFFFF
+    return start
+
+
+def build_directory(entries):
+    data = bytearray(SECTOR_SIZE)
+    offset = 0
+    for item in entries:
+        data[offset:offset + 32] = item
+        offset += 32
+    return bytes(data)
+
+
+def main(argv):
+    if len(argv) < 2:
+        raise SystemExit('usage: make_fat32_layout.py <disk.img> [user-elf ...]')
+
+    image_path = argv[1]
+    user_paths = argv[2:]
+    size = os.path.getsize(image_path)
     if size != TOTAL_SECTORS * SECTOR_SIZE:
         raise SystemExit(f"expected 64 MiB image, got {size} bytes")
+
+    cluster_size = SECTOR_SIZE * SECTORS_PER_CLUSTER
+    fat_entries = [0x0FFFFFF8, 0xFFFFFFFF]
+
+    motd_data = b"MyVibeOS FAT32 demo volume."
+    readme_data = b"/bin is reserved for later user programs."
+
+    root_entries = []
+    bin_entries = []
+    etc_entries = []
+    tmp_entries = []
+    cluster_payloads = {}
+
+    root_cluster = allocate_chain(fat_entries, 1)
+    bin_cluster = allocate_chain(fat_entries, 1)
+    etc_cluster = allocate_chain(fat_entries, 1)
+    tmp_cluster = allocate_chain(fat_entries, 1)
+
+    root_entries.extend([
+        dirent('BIN', 0x10, bin_cluster, 0),
+        dirent('ETC', 0x10, etc_cluster, 0),
+        dirent('TMP', 0x10, tmp_cluster, 0),
+    ])
+    bin_entries.extend([
+        dot_entry('.', bin_cluster),
+        dot_entry('..', root_cluster),
+    ])
+    etc_entries.extend([
+        dot_entry('.', etc_cluster),
+        dot_entry('..', root_cluster),
+    ])
+    tmp_entries.extend([
+        dot_entry('.', tmp_cluster),
+        dot_entry('..', root_cluster),
+    ])
+
+    def add_file(dir_entries, short_name, data):
+        chunks = split_clusters(data, cluster_size)
+        first_cluster = allocate_chain(fat_entries, len(chunks))
+        for idx, chunk in enumerate(chunks):
+            cluster_payloads[first_cluster + idx] = chunk
+        dir_entries.append(dirent(short_name, 0x20, first_cluster, len(data)))
+
+    add_file(bin_entries, 'README.TXT', readme_data)
+    add_file(etc_entries, 'MOTD.TXT', motd_data)
+
+    for user_path in user_paths:
+        base = os.path.basename(user_path)
+        with open(user_path, 'rb') as fp:
+            data = fp.read()
+        add_file(bin_entries, base.upper(), data)
+
+    cluster_payloads[root_cluster] = build_directory(root_entries)
+    cluster_payloads[bin_cluster] = build_directory(bin_entries)
+    cluster_payloads[etc_cluster] = build_directory(etc_entries)
+    cluster_payloads[tmp_cluster] = build_directory(tmp_entries)
 
     boot = bytearray(SECTOR_SIZE)
     boot[0:3] = b'\xeb\x58\x90'
@@ -108,36 +180,15 @@ def main(path):
     fsinfo = bytearray(SECTOR_SIZE)
     put_le32(fsinfo, 0, 0x41615252)
     put_le32(fsinfo, 484, 0x61417272)
-    put_le32(fsinfo, 488, TOTAL_SECTORS - (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) - 6)
-    put_le32(fsinfo, 492, 8)
+    put_le32(fsinfo, 488, TOTAL_SECTORS - (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) - len(fat_entries))
+    put_le32(fsinfo, 492, len(fat_entries))
     put_le16(fsinfo, 510, 0xAA55)
 
     fat = bytearray(SECTORS_PER_FAT * SECTOR_SIZE)
-    entries = [0x0FFFFFF8, 0xFFFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF,
-               0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF]
-    for idx, value in enumerate(entries):
+    for idx, value in enumerate(fat_entries):
         put_le32(fat, idx * 4, value)
 
-    root = bytearray(SECTOR_SIZE)
-    root[0:32] = dirent('BIN', 0x10, CLUSTER_BIN, 0)
-    root[32:64] = dirent('ETC', 0x10, CLUSTER_ETC, 0)
-    root[64:96] = dirent('TMP', 0x10, CLUSTER_TMP, 0)
-
-    bindir = bytearray(SECTOR_SIZE)
-    bindir[0:32] = dot_entry('.', CLUSTER_BIN)
-    bindir[32:64] = dot_entry('..', ROOT_CLUSTER)
-    bindir[64:96] = dirent('README.TXT', 0x20, CLUSTER_README, len(README))
-
-    etcdir = bytearray(SECTOR_SIZE)
-    etcdir[0:32] = dot_entry('.', CLUSTER_ETC)
-    etcdir[32:64] = dot_entry('..', ROOT_CLUSTER)
-    etcdir[64:96] = dirent('MOTD.TXT', 0x20, CLUSTER_MOTD, len(MOTD))
-
-    tmpdir = bytearray(SECTOR_SIZE)
-    tmpdir[0:32] = dot_entry('.', CLUSTER_TMP)
-    tmpdir[32:64] = dot_entry('..', ROOT_CLUSTER)
-
-    with open(path, 'r+b') as f:
+    with open(image_path, 'r+b') as f:
         f.seek(0)
         f.write(b'\x00' * size)
         write_sector(f, 0, bytes(boot))
@@ -147,15 +198,9 @@ def main(path):
         for fat_index in range(FAT_COUNT):
             f.seek((RESERVED_SECTORS + fat_index * SECTORS_PER_FAT) * SECTOR_SIZE)
             f.write(fat)
-        write_cluster(f, ROOT_CLUSTER, bytes(root))
-        write_cluster(f, CLUSTER_BIN, bytes(bindir))
-        write_cluster(f, CLUSTER_ETC, bytes(etcdir))
-        write_cluster(f, CLUSTER_TMP, bytes(tmpdir))
-        write_cluster(f, CLUSTER_MOTD, MOTD)
-        write_cluster(f, CLUSTER_README, README)
+        for cluster, payload in cluster_payloads.items():
+            write_cluster(f, cluster, payload)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
-        raise SystemExit('usage: make_fat32_layout.py <disk.img>')
-    main(sys.argv[1])
+    main(sys.argv)

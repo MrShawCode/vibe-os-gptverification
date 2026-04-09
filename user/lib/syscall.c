@@ -74,3 +74,29 @@ int user_pc_should_stop(void) {
 int user_pc_claim_role(void) {
   return (int)user_syscall3(USER_SYS_PC_CLAIM_ROLE, 0, 0, 0);
 }
+
+int user_getc(void) {
+  return (int)user_syscall3(USER_SYS_GETC, 0, 0, 0);
+}
+
+int user_ls(const char *path) {
+  return (int)user_syscall3(USER_SYS_LS, (unsigned long)path, 0, 0);
+}
+
+int user_cat(const char *path) {
+  return (int)user_syscall3(USER_SYS_CAT, (unsigned long)path, 0, 0);
+}
+
+int user_run(const char *path) {
+  return (int)user_syscall3(USER_SYS_RUN, (unsigned long)path, 0, 0);
+}
+
+int user_fsck(void) {
+  return (int)user_syscall3(USER_SYS_FSCK, 0, 0, 0);
+}
+
+void user_shutdown(void) {
+  (void)user_syscall3(USER_SYS_SHUTDOWN, 0, 0, 0);
+  for (;;) {
+  }
+}

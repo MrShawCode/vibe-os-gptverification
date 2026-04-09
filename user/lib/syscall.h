@@ -17,6 +17,12 @@
 #define USER_SYS_PC_CONSUME_COMMIT 12UL
 #define USER_SYS_PC_SHOULD_STOP 13UL
 #define USER_SYS_PC_CLAIM_ROLE 14UL
+#define USER_SYS_GETC 15UL
+#define USER_SYS_LS 16UL
+#define USER_SYS_CAT 17UL
+#define USER_SYS_RUN 18UL
+#define USER_SYS_FSCK 19UL
+#define USER_SYS_SHUTDOWN 20UL
 
 #define USER_SLEEP_TICKS_PER_SECOND 10UL
 
@@ -36,6 +42,12 @@ int user_pc_buffer_get(void);
 int user_pc_consume_commit(int item);
 int user_pc_should_stop(void);
 int user_pc_claim_role(void);
+int user_getc(void);
+int user_ls(const char *path);
+int user_cat(const char *path);
+int user_run(const char *path);
+int user_fsck(void);
+void user_shutdown(void);
 int printf(const char *fmt, ...);
 
 #endif

@@ -73,6 +73,7 @@ void proc_print_model(void);
 void proc_print_ps(void);
 void proc_print_timer_queue(void);
 int proc_run_loadtest(void);
+int proc_boot_user_shell(void);
 int proc_handle_user_trap(struct trap_frame *frame);
 int proc_handle_timer_interrupt(struct trap_frame *frame);
 const struct process *proc_current(void);

@@ -1,16 +1,23 @@
+
 #include "console.h"
 #include "csr.h"
 #include "debug.h"
 #include "error.h"
+#include "fat32.h"
 #include "heap.h"
 #include "log.h"
 #include "mm.h"
 #include "paging.h"
 #include "proc.h"
+#include "sbi.h"
 #include "string.h"
 #include "uapp.h"
+#include "vfs.h"
 
 #define PROC_KERNEL_STACK_SIZE (16UL * 1024UL)
+#define PROC_PATH_CAP 32
+#define PROC_READ_CAP (32UL * 1024UL)
+
 #define PROC_SYSCALL_WRITE 1UL
 #define PROC_SYSCALL_EXIT  2UL
 #define PROC_SYSCALL_YIELD 3UL
@@ -25,6 +32,13 @@
 #define PROC_SYSCALL_PC_CONSUME_COMMIT 12UL
 #define PROC_SYSCALL_PC_SHOULD_STOP 13UL
 #define PROC_SYSCALL_PC_CLAIM_ROLE 14UL
+#define PROC_SYSCALL_GETC 15UL
+#define PROC_SYSCALL_LS 16UL
+#define PROC_SYSCALL_CAT 17UL
+#define PROC_SYSCALL_RUN 18UL
+#define PROC_SYSCALL_FSCK 19UL
+#define PROC_SYSCALL_SHUTDOWN 20UL
+
 #define ELF_PF_X 1UL
 #define ELF_PF_R 4UL
 #define PROC_WAIT_NONE 0UL
@@ -110,6 +124,9 @@ static enum proc_run_event g_run_event;
 static int g_user_trap_active;
 static int g_current_slot;
 static int g_rr_cursor;
+static int g_user_shell_session;
+static char g_pending_user_path[PROC_PATH_CAP];
+static int g_have_pending_user_path;
 
 static void proc_copy_name(char *dst, const char *src) {
   size_t i;
@@ -117,6 +134,28 @@ static void proc_copy_name(char *dst, const char *src) {
     dst[i] = src[i];
   }
   dst[i] = '\0';
+}
+
+static void proc_copy_path(char *dst, size_t cap, const char *src) {
+  size_t i = 0;
+  while (i + 1 < cap && src[i] != '\0') {
+    dst[i] = src[i];
+    ++i;
+  }
+  if (cap != 0) {
+    dst[i] = '\0';
+  }
+}
+
+static const char *proc_basename(const char *path) {
+  const char *name = path;
+  while (*path != '\0') {
+    if (*path == '/') {
+      name = path + 1;
+    }
+    ++path;
+  }
+  return *name == '\0' ? "/" : name;
 }
 
 static const char *proc_state_name(enum proc_state state) {
@@ -199,24 +238,16 @@ static uint64_t proc_elf_segment_flags(const struct elf64_phdr *phdr) {
   return flags;
 }
 
-static int proc_validate_uapp(const struct uapp_blob *blob) {
-  if (blob->size < sizeof(struct elf64_ehdr)) {
+static int proc_validate_elf(const uint8_t *data, uint64_t size) {
+  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)data;
+
+  if (size < sizeof(struct elf64_ehdr)) {
     return 0;
   }
-  return blob->ehdr->e_ident[0] == 0x7f &&
-         blob->ehdr->e_ident[1] == 'E' &&
-         blob->ehdr->e_ident[2] == 'L' &&
-         blob->ehdr->e_ident[3] == 'F';
-}
-
-static void proc_print_one(const struct process *proc) {
-  log_printf("  pid=%lu role=%s name=%s state=%s flags=0x%lx satp_root=0x%lx\n",
-             proc->pid,
-             proc_role_name(proc),
-             proc->name[0] != '\0' ? proc->name : "(empty)",
-             proc_state_name(proc->state),
-             proc->flags,
-             proc->page_table_root);
+  return ehdr->e_ident[0] == 0x7f &&
+         ehdr->e_ident[1] == 'E' &&
+         ehdr->e_ident[2] == 'L' &&
+         ehdr->e_ident[3] == 'F';
 }
 
 static uint64_t proc_stack_top_for_slot(int slot) {
@@ -242,6 +273,15 @@ static int proc_alloc_slot(void) {
   return -1;
 }
 
+static void proc_reset_user_world(void) {
+  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
+  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
+  memset(g_users, 0, sizeof(g_users));
+  memset(g_timer_wait, 0, sizeof(g_timer_wait));
+  memset(g_sems, 0, sizeof(g_sems));
+  g_current_slot = -1;
+  g_rr_cursor = 0;
+}
 static int proc_any_user_alive(void) {
   int i;
   for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
@@ -262,6 +302,30 @@ static int proc_find_next_ready_slot(void) {
     }
   }
   return -1;
+}
+
+static void proc_timer_queue_insert(int slot, uint64_t sleep_ticks) {
+  g_timer_wait[slot].proc = &g_users[slot].proc;
+  g_timer_wait[slot].wake_tick = clock_tick_count() + sleep_ticks;
+  g_timer_wait[slot].active = 1;
+}
+
+static void proc_timer_queue_wake_ready(void) {
+  int i;
+  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+    if (!g_timer_wait[i].active) {
+      continue;
+    }
+    if (clock_tick_count() < g_timer_wait[i].wake_tick) {
+      continue;
+    }
+    g_timer_wait[i].active = 0;
+    if (g_users[i].used && g_users[i].proc.state == PROC_BLOCKED && g_users[i].wait_reason == PROC_WAIT_SLEEP) {
+      g_users[i].wait_reason = PROC_WAIT_NONE;
+      g_users[i].proc.state = PROC_READY;
+      g_loadtest_result.wake_count += 1;
+    }
+  }
 }
 
 static void proc_sem_wake_one(int sem_id) {
@@ -298,30 +362,6 @@ static void proc_pc_shutdown_release(void) {
   }
 }
 
-static void proc_timer_queue_insert(int slot, uint64_t sleep_ticks) {
-  g_timer_wait[slot].proc = &g_users[slot].proc;
-  g_timer_wait[slot].wake_tick = clock_tick_count() + sleep_ticks;
-  g_timer_wait[slot].active = 1;
-}
-
-static void proc_timer_queue_wake_ready(void) {
-  int i;
-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
-    if (!g_timer_wait[i].active) {
-      continue;
-    }
-    if (clock_tick_count() < g_timer_wait[i].wake_tick) {
-      continue;
-    }
-    g_timer_wait[i].active = 0;
-    if (g_users[i].used && g_users[i].proc.state == PROC_BLOCKED && g_users[i].wait_reason == PROC_WAIT_SLEEP) {
-      g_users[i].wait_reason = PROC_WAIT_NONE;
-      g_users[i].proc.state = PROC_READY;
-      g_loadtest_result.wake_count += 1;
-    }
-  }
-}
-
 static void proc_copy_and_relocate_stack(int parent_slot, int child_slot, struct trap_frame *child_frame) {
   uint64_t parent_lo = g_users[parent_slot].proc.image.user_stack_limit;
   uint64_t parent_hi = g_users[parent_slot].proc.image.user_stack_top;
@@ -351,20 +391,118 @@ static void proc_copy_and_relocate_stack(int parent_slot, int child_slot, struct
   }
 }
 
-static int proc_create_initial_task(void) {
-  const struct uapp_blob *blob = uapp_default_blob();
-  const struct elf64_ehdr *ehdr = blob->ehdr;
+static int proc_copy_user_string(uint64_t user_ptr, char *dst, size_t cap) {
+  size_t i;
+  const char *src = (const char *)(uintptr_t)user_ptr;
+
+  if (user_ptr == 0 || dst == 0 || cap == 0) {
+    return MYV_EINVAL;
+  }
+  proc_user_access_begin();
+  for (i = 0; i + 1 < cap; ++i) {
+    dst[i] = src[i];
+    if (dst[i] == '\0') {
+      proc_user_access_end();
+      return MYV_EOK;
+    }
+  }
+  dst[cap - 1] = '\0';
+  proc_user_access_end();
+  return MYV_ERANGE;
+}
+
+static int proc_set_pending_path(const char *path) {
+  if (path == 0 || path[0] == '\0') {
+    return MYV_EINVAL;
+  }
+  proc_copy_path(g_pending_user_path, sizeof(g_pending_user_path), path);
+  g_have_pending_user_path = 1;
+  return MYV_EOK;
+}
+
+static int proc_normalize_run_path(const char *src, char *dst, size_t cap) {
+  size_t len = 0;
+  size_t i = 0;
+  int has_dot = 0;
+
+  if (src == 0 || src[0] == '\0' || cap == 0) {
+    return MYV_EINVAL;
+  }
+  if (src[0] != '/') {
+    const char *prefix = "/bin/";
+    while (prefix[len] != '\0' && len + 1 < cap) {
+      dst[len] = prefix[len];
+      ++len;
+    }
+  }
+  while (src[i] != '\0' && len + 1 < cap) {
+    if (src[i] == '.') {
+      has_dot = 1;
+    }
+    dst[len++] = src[i++];
+  }
+  if (src[i] != '\0') {
+    return MYV_ERANGE;
+  }
+  if (!has_dot) {
+    const char *suffix = ".elf";
+    size_t j = 0;
+    while (suffix[j] != '\0' && len + 1 < cap) {
+      dst[len++] = suffix[j++];
+    }
+    if (suffix[j] != '\0') {
+      return MYV_ERANGE;
+    }
+  }
+  dst[len] = '\0';
+  return MYV_EOK;
+}
+
+static int proc_read_vfs_file(const char *path, uint8_t **out_data, uint64_t *out_size) {
+  struct vnode node;
+  const struct mount *mount = vfs_root_mount();
+  uint8_t *buffer;
+  uint32_t size = 0;
+  int rc;
+
+  if (mount == 0 || !mount->mounted || mount->ops == 0) {
+    return MYV_ENODEV;
+  }
+  rc = mount->ops->lookup(path, &node);
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  if (node.type != VFS_NODE_FILE || node.size == 0 || node.size > PROC_READ_CAP) {
+    return MYV_ESTATE;
+  }
+
+  buffer = (uint8_t *)(uintptr_t)kmalloc((size_t)node.size + 1U);
+  if (buffer == 0) {
+    return MYV_ESTATE;
+  }
+  rc = mount->ops->read(path, (char *)(void *)buffer, node.size + 1U, &size);
+  if (rc != MYV_EOK) {
+    kfree((void *)(uintptr_t)buffer);
+    return rc;
+  }
+  *out_data = buffer;
+  *out_size = size;
+  return MYV_EOK;
+}
+
+static int proc_create_task_from_blob(const char *display_name, const uint8_t *data, uint64_t size) {
+  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)data;
   const struct elf64_phdr *phdrs;
-  uint64_t i;
   uint64_t load_lo = ~0UL;
   uint64_t load_hi = 0;
+  uint64_t i;
   int slot;
   uint64_t kernel_stack_base;
 
-  if (!proc_validate_uapp(blob)) {
+  if (!proc_validate_elf(data, size)) {
     return MYV_EINVAL;
   }
-  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(struct elf64_phdr) > blob->size) {
+  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(struct elf64_phdr) > size) {
     return MYV_EINVAL;
   }
 
@@ -372,13 +510,12 @@ static int proc_create_initial_task(void) {
   if (slot < 0) {
     return MYV_ESTATE;
   }
-
   kernel_stack_base = (uint64_t)(uintptr_t)kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
   if (kernel_stack_base == 0) {
     return MYV_ESTATE;
   }
 
-  phdrs = (const struct elf64_phdr *)(const void *)(blob->start + ehdr->e_phoff);
+  phdrs = (const struct elf64_phdr *)(const void *)(data + ehdr->e_phoff);
   for (i = 0; i < (uint64_t)ehdr->e_phnum; ++i) {
     const struct elf64_phdr *ph = &phdrs[i];
     uint64_t seg_start;
@@ -388,7 +525,7 @@ static int proc_create_initial_task(void) {
     if (ph->p_type != UAPP_ELF_PT_LOAD || ph->p_memsz == 0) {
       continue;
     }
-    if (ph->p_offset + ph->p_filesz > blob->size) {
+    if (ph->p_offset + ph->p_filesz > size) {
       return MYV_EINVAL;
     }
 
@@ -402,7 +539,7 @@ static int proc_create_initial_task(void) {
     proc_user_access_begin();
     memset((void *)(uintptr_t)ph->p_vaddr, 0, (size_t)ph->p_memsz);
     memcpy((void *)(uintptr_t)ph->p_vaddr,
-           (const void *)(uintptr_t)(blob->start + ph->p_offset),
+           (const void *)(uintptr_t)(data + ph->p_offset),
            (size_t)ph->p_filesz);
     proc_user_access_end();
 
@@ -414,9 +551,13 @@ static int proc_create_initial_task(void) {
     }
   }
 
+  if (load_hi <= load_lo) {
+    return MYV_EINVAL;
+  }
+
   g_users[slot].proc.pid = g_proc_model.next_pid++;
   g_users[slot].proc.state = PROC_READY;
-  proc_copy_name(g_users[slot].proc.name, uapp_default_name());
+  proc_copy_name(g_users[slot].proc.name, display_name);
   g_users[slot].proc.page_table_root = paging_get_info()->root_pt_pa;
   g_users[slot].proc.kernel_stack_base = kernel_stack_base;
   g_users[slot].proc.kernel_stack_top = kernel_stack_base + PROC_KERNEL_STACK_SIZE;
@@ -434,6 +575,12 @@ static int proc_create_initial_task(void) {
     return MYV_ESTATE;
   }
 
+  proc_user_access_begin();
+  memset((void *)(uintptr_t)g_users[slot].proc.image.user_stack_limit,
+         0,
+         (size_t)PROC_MODEL_USER_STACK_SIZE);
+  proc_user_access_end();
+
   memset(&g_users[slot].frame, 0, sizeof(g_users[slot].frame));
   g_users[slot].frame.gpr[2] = g_users[slot].proc.image.user_stack_top;
   g_users[slot].frame.sepc = ehdr->e_entry;
@@ -446,24 +593,119 @@ static int proc_create_initial_task(void) {
   g_loadtest_result.user_stack_limit = g_users[slot].proc.image.user_stack_limit;
   g_loadtest_result.load_base = load_lo;
   g_loadtest_result.load_end = load_hi;
-
   return slot;
+}
+
+static int proc_create_task_from_path(const char *path) {
+  uint8_t *data = 0;
+  uint64_t size = 0;
+  int slot;
+  int rc = proc_read_vfs_file(path, &data, &size);
+
+  if (rc != MYV_EOK) {
+    return rc;
+  }
+  slot = proc_create_task_from_blob(proc_basename(path), data, size);
+  kfree((void *)(uintptr_t)data);
+  return slot;
+}
+
+static void proc_print_one(const struct process *proc) {
+  log_printf("  pid=%lu role=%s name=%s state=%s flags=0x%lx satp_root=0x%lx\n",
+             proc->pid,
+             proc_role_name(proc),
+             proc->name[0] != '\0' ? proc->name : "(empty)",
+             proc_state_name(proc->state),
+             proc->flags,
+             proc->page_table_root);
+}
+
+static void proc_schedule_until_quiescent(void) {
+  while (proc_any_user_alive()) {
+    int next;
+
+    proc_timer_queue_wake_ready();
+    next = proc_find_next_ready_slot();
+    if (next >= 0) {
+      g_current_slot = next;
+      proc_set_current(&g_users[next].proc, PROC_RUNNING);
+      g_run_event = PROC_RUN_NONE;
+      ++g_loadtest_result.scheduler_passes;
+      proc_enter_user(&g_users[next].frame, &g_kernel_resume_frame, g_users[next].proc.kernel_stack_top);
+      if (g_users[next].proc.state == PROC_RUNNING) {
+        g_users[next].proc.state = PROC_READY;
+      }
+      continue;
+    }
+
+    proc_set_current(&g_idle_proc, PROC_RUNNING);
+    csr_set_sstatus_bits(SSTATUS_SIE);
+    __asm__ volatile("wfi");
+    if (g_idle_proc.state == PROC_RUNNING) {
+      g_idle_proc.state = PROC_READY;
+    }
+  }
+}
+
+static int proc_run_path_once(const char *path, int verbose) {
+  int slot;
+
+  proc_reset_user_world();
+  slot = proc_create_task_from_path(path);
+  if (slot < 0) {
+    if (verbose) {
+      log_printf("loader: failed to open %s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)(-slot), error_string(slot));
+    }
+    return slot;
+  }
+
+  g_boot_proc.state = PROC_BLOCKED;
+  g_user_trap_active = 1;
+  g_proc_model.has_real_user_process = 1;
+
+  if (verbose) {
+    log_printf("loader: path=%s entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
+               path,
+               g_loadtest_result.entry,
+               g_loadtest_result.user_stack_limit,
+               g_loadtest_result.user_stack_top,
+               g_loadtest_result.load_base,
+               g_loadtest_result.load_end);
+  }
+
+  proc_schedule_until_quiescent();
+
+  g_user_trap_active = 0;
+  proc_set_current(&g_boot_proc, PROC_RUNNING);
+  g_loadtest_result.completed = 1;
+
+  if (verbose) {
+    log_printf("loader: path=%s exit_code=%lu bytes_written=%lu schedules=%lu forks=%lu yields=%lu sleeps=%lu timeslices=%lu\n",
+               path,
+               g_loadtest_result.exit_code,
+               g_loadtest_result.bytes_written,
+               g_loadtest_result.scheduler_passes,
+               g_loadtest_result.fork_count,
+               g_loadtest_result.yield_count,
+               g_loadtest_result.sleep_count,
+               g_loadtest_result.timeslice_count);
+  }
+  return MYV_EOK;
 }
 
 void proc_init(void) {
   void *idle_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
   void *kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
-  int i;
 
   memset(&g_idle_proc, 0, sizeof(g_idle_proc));
   memset(&g_boot_proc, 0, sizeof(g_boot_proc));
   memset(&g_proc_model, 0, sizeof(g_proc_model));
   memset(&g_kernel_resume_frame, 0, sizeof(g_kernel_resume_frame));
-  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
-  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
-  memset(g_users, 0, sizeof(g_users));
-  memset(g_timer_wait, 0, sizeof(g_timer_wait));
-  memset(g_sems, 0, sizeof(g_sems));
+  proc_reset_user_world();
+  g_pending_user_path[0] = '\0';
+  g_have_pending_user_path = 0;
+  g_user_shell_session = 0;
+  g_run_event = PROC_RUN_NONE;
 
   g_idle_proc.pid = PROC_PID_IDLE;
   g_idle_proc.state = PROC_READY;
@@ -490,27 +732,17 @@ void proc_init(void) {
   g_proc_model.idle_pid = g_idle_proc.pid;
   g_proc_model.current_state = g_boot_proc.state;
   g_proc_model.has_real_user_process = 0;
-  g_user_trap_active = 0;
-  g_run_event = PROC_RUN_NONE;
-  g_current_slot = -1;
-  g_rr_cursor = 0;
-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
-    g_timer_wait[i].proc = 0;
-  }
 
-  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=yes rr_slice=%lu time-units (~100ms)\n",
+  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu fs-loader=yes user-shell-default=/bin/ush.elf\n",
              g_boot_proc.pid,
              g_boot_proc.name,
-             g_idle_proc.pid,
-             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
+             g_idle_proc.pid);
 }
-
 void proc_print_model(void) {
   log_printf("process model:\n");
-  log_printf("  scheduler: round-robin over multiple user tasks with shared code/data and per-task user stacks\n");
-  log_printf("  fork model: minimal in-address-space fork copies the caller stack to a dedicated child stack slot\n");
-  log_printf("  synchronization: kernel semaphores provide count, wait queue, P/V, and wakeup paths\n");
-  log_printf("  producer-consumer demo: 2 producers + 2 consumers + single buffer + total 50 items\n");
+  log_printf("  boot path: blk -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
+  log_printf("  shell model: builtins ls/cat/run/fsck/halt; kernel shell remains fallback-only\n");
+  log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");
   log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
              g_current->pid, g_current->name, proc_state_name(g_current->state));
 }
@@ -525,8 +757,10 @@ void proc_print_ps(void) {
       proc_print_one(&g_users[i].proc);
     }
   }
-  log_printf("  current pid=%lu next_pid=%lu loader_default=%s\n",
-             g_proc_model.current_pid, g_proc_model.next_pid, uapp_default_name());
+  log_printf("  current pid=%lu next_pid=%lu pending_user_path=%s\n",
+             g_proc_model.current_pid,
+             g_proc_model.next_pid,
+             g_have_pending_user_path ? g_pending_user_path : "(none)");
 }
 
 void proc_print_timer_queue(void) {
@@ -551,68 +785,60 @@ void proc_print_timer_queue(void) {
 }
 
 int proc_run_loadtest(void) {
-  int slot = proc_create_initial_task();
+  int rc = proc_run_path_once("/bin/pcdemo.elf", 1);
+  if (rc == MYV_EOK) {
+    log_printf("loadtest: filesystem loader summary produced=%lu consumed=%lu forks=%lu sem_waits=%lu sem_wakes=%lu buffer_capacity=1 switched=%s\n",
+               (uint64_t)g_pc_runtime.next_item,
+               (uint64_t)g_pc_runtime.consumed_total,
+               g_loadtest_result.fork_count,
+               g_loadtest_result.semaphore_waits,
+               g_loadtest_result.semaphore_wakes,
+               g_loadtest_result.did_switch ? "yes" : "no");
+  }
+  return rc;
+}
 
-  if (slot < 0) {
-    log_printf("loadtest: loader preparation failed rc=%d\n", slot);
-    return slot;
+int proc_boot_user_shell(void) {
+  int rc = MYV_EOK;
+
+  if (vfs_root_mount() == 0 || !vfs_root_mount()->mounted) {
+    return MYV_ENODEV;
   }
 
-  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
-  memset(g_sems, 0, sizeof(g_sems));
-  g_pc_runtime.total_target = 50;
-  g_pc_runtime.next_role_claim = 0;
-  g_boot_proc.state = PROC_BLOCKED;
-  g_user_trap_active = 1;
-  g_proc_model.has_real_user_process = 1;
+  g_user_shell_session = 1;
+  g_have_pending_user_path = 0;
+  proc_set_pending_path("/bin/ush.elf");
 
-  log_printf("loadtest: embedded loader reused for default target %s\n", uapp_default_name());
-  log_printf("loadtest: entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
-             g_loadtest_result.entry,
-             g_loadtest_result.user_stack_limit,
-             g_loadtest_result.user_stack_top,
-             g_loadtest_result.load_base,
-             g_loadtest_result.load_end);
+  while (g_have_pending_user_path) {
+    char launch_path[PROC_PATH_CAP];
+    int launching_shell;
 
-  while (proc_any_user_alive()) {
-    int next;
+    proc_copy_path(launch_path, sizeof(launch_path), g_pending_user_path);
+    g_pending_user_path[0] = '\0';
+    g_have_pending_user_path = 0;
+    launching_shell = strcmp(launch_path, "/bin/ush.elf") == 0;
 
-    proc_timer_queue_wake_ready();
-    next = proc_find_next_ready_slot();
-    if (next >= 0) {
-      g_current_slot = next;
-      proc_set_current(&g_users[next].proc, PROC_RUNNING);
-      g_run_event = PROC_RUN_NONE;
-      ++g_loadtest_result.scheduler_passes;
-      proc_enter_user(&g_users[next].frame, &g_kernel_resume_frame, g_users[next].proc.kernel_stack_top);
-      if (g_users[next].proc.state == PROC_RUNNING) {
-        g_users[next].proc.state = PROC_READY;
+    rc = proc_run_path_once(launch_path, 1);
+    if (rc != MYV_EOK) {
+      if (!launching_shell) {
+        log_printf("user session: falling back to /bin/ush.elf after run failure\n");
+        (void)proc_set_pending_path("/bin/ush.elf");
+        continue;
       }
+      break;
+    }
+
+    if (g_have_pending_user_path) {
       continue;
     }
-
-    proc_set_current(&g_idle_proc, PROC_RUNNING);
-    csr_set_sstatus_bits(SSTATUS_SIE);
-    __asm__ volatile("wfi");
-    if (g_idle_proc.state == PROC_RUNNING) {
-      g_idle_proc.state = PROC_READY;
+    if (launching_shell) {
+      break;
     }
+    (void)proc_set_pending_path("/bin/ush.elf");
   }
 
-  g_user_trap_active = 0;
-  proc_set_current(&g_boot_proc, PROC_RUNNING);
-  g_loadtest_result.completed = 1;
-  log_printf("loadtest: pcdemo summary producers=%lu consumers=%lu produced=%lu consumed=%lu forks=%lu sem_waits=%lu sem_wakes=%lu buffer_capacity=1 switched=%s\n",
-             (uint64_t)g_pc_runtime.producer_count,
-             (uint64_t)g_pc_runtime.consumer_count,
-             (uint64_t)g_pc_runtime.next_item,
-             (uint64_t)g_pc_runtime.consumed_total,
-             g_loadtest_result.fork_count,
-             g_loadtest_result.semaphore_waits,
-             g_loadtest_result.semaphore_wakes,
-             g_loadtest_result.did_switch ? "yes" : "no");
-  proc_print_ps();
-  return MYV_EOK;
+  g_user_shell_session = 0;
+  return rc;
 }
 
 int proc_handle_timer_interrupt(struct trap_frame *frame) {
@@ -685,6 +911,49 @@ static int proc_do_fork(struct trap_frame *frame) {
   return 1;
 }
 
+static int proc_sys_ls(const char *path) {
+  struct vnode entries[16];
+  size_t count = 0;
+  size_t i;
+  const struct mount *mount = vfs_root_mount();
+  int rc;
+
+  if (mount == 0 || !mount->mounted || mount->ops == 0) {
+    return MYV_ENODEV;
+  }
+  rc = mount->ops->list(path, entries, sizeof(entries) / sizeof(entries[0]), &count);
+  if (rc != MYV_EOK) {
+    log_printf("ls: path=%s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)rc, error_string(rc));
+    return rc;
+  }
+  log_printf("ls %s:\n", path);
+  for (i = 0; i < count; ++i) {
+    log_printf("  %s%s size=%lu\n",
+               entries[i].path,
+               entries[i].type == VFS_NODE_DIR ? "/" : "",
+               (uint64_t)entries[i].size);
+  }
+  return MYV_EOK;
+}
+static int proc_sys_cat(const char *path) {
+  char buffer[256];
+  uint32_t size = 0;
+  const struct mount *mount = vfs_root_mount();
+  int rc;
+
+  if (mount == 0 || !mount->mounted || mount->ops == 0) {
+    return MYV_ENODEV;
+  }
+  rc = mount->ops->read(path, buffer, sizeof(buffer), &size);
+  if (rc != MYV_EOK) {
+    log_printf("cat: path=%s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)rc, error_string(rc));
+    return rc;
+  }
+  log_printf("cat %s size=%lu\n", path, (uint64_t)size);
+  log_printf("%s\n", buffer);
+  return MYV_EOK;
+}
+
 int proc_handle_user_trap(struct trap_frame *frame) {
   uint64_t syscall_nr;
   int sem_id;
@@ -720,6 +989,7 @@ int proc_handle_user_trap(struct trap_frame *frame) {
 
   if (syscall_nr == PROC_SYSCALL_EXIT) {
     frame->sepc += 4;
+    g_loadtest_result.exit_code = (int)frame->gpr[10];
     g_users[g_current_slot].proc.state = PROC_ZOMBIE;
     g_run_event = PROC_RUN_EXITED;
     g_loadtest_result.did_switch = 1;
@@ -869,9 +1139,67 @@ int proc_handle_user_trap(struct trap_frame *frame) {
     return 1;
   }
 
-  if (syscall_nr == PROC_SYSCALL_PC_SHOULD_STOP) {
+  if (syscall_nr == PROC_SYSCALL_GETC) {
     frame->sepc += 4;
-    frame->gpr[10] = (uint64_t)g_pc_runtime.shutdown;
+    frame->gpr[10] = (uint64_t)console_getc();
+    return 1;
+  }
+  if (syscall_nr == PROC_SYSCALL_LS) {
+    char path[PROC_PATH_CAP];
+    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
+    frame->sepc += 4;
+    if (rc != MYV_EOK) {
+      frame->gpr[10] = (uint64_t)-1;
+      return 1;
+    }
+    if (path[0] == '\0') {
+      proc_copy_path(path, sizeof(path), "/");
+    }
+    frame->gpr[10] = (uint64_t)proc_sys_ls(path);
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_CAT) {
+    char path[PROC_PATH_CAP];
+    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
+    frame->sepc += 4;
+    if (rc != MYV_EOK) {
+      frame->gpr[10] = (uint64_t)-1;
+      return 1;
+    }
+    frame->gpr[10] = (uint64_t)proc_sys_cat(path);
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_RUN) {
+    char path[PROC_PATH_CAP];
+    char normalized[PROC_PATH_CAP];
+    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
+    frame->sepc += 4;
+    if (rc != MYV_EOK || !g_user_shell_session || proc_normalize_run_path(path, normalized, sizeof(normalized)) != MYV_EOK) {
+      frame->gpr[10] = (uint64_t)-1;
+      return 1;
+    }
+    (void)proc_set_pending_path(normalized);
+    g_users[g_current_slot].proc.state = PROC_ZOMBIE;
+    g_loadtest_result.did_switch = 1;
+    g_run_event = PROC_RUN_EXITED;
+    frame->gpr[10] = 0;
+    *frame = g_kernel_resume_frame;
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_FSCK) {
+    frame->sepc += 4;
+    fat_print_fsck();
+    frame->gpr[10] = 0;
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_SHUTDOWN) {
+    frame->sepc += 4;
+    log_printf("shutdown requested from user space\n");
+    sbi_shutdown();
     return 1;
   }
 
@@ -887,3 +1215,6 @@ const struct process *proc_current(void) {
 const struct proc_model_info *proc_model_info(void) {
   return &g_proc_model;
 }
+
+
+

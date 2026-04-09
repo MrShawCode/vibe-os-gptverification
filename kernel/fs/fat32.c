@@ -596,3 +596,155 @@ int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32
   return fat_read_file_internal(path, buffer, capacity, out_size);
 }
 
+
+struct fat_fsck_report {
+  uint32_t free_clusters;
+  uint32_t used_clusters;
+  uint32_t bad_clusters;
+  uint32_t reserved_clusters;
+  uint32_t end_markers;
+  uint32_t reachable_clusters;
+  uint32_t dir_count;
+  uint32_t file_count;
+  uint32_t warnings;
+  uint32_t errors;
+};
+
+static uint32_t fat_cluster_chain_length(uint32_t start_cluster, struct fat_fsck_report *report) {
+  uint32_t current = start_cluster;
+  uint32_t steps = 0;
+  int rc = MYV_EOK;
+
+  if (start_cluster < 2U) {
+    return 0;
+  }
+  while (current >= 2U && current < FAT_CLUSTER_END) {
+    ++steps;
+    if (steps > g_fat_info.cluster_count) {
+      ++report->errors;
+      return steps;
+    }
+    current = fat_next_cluster(current, &rc);
+    if (rc != MYV_EOK) {
+      ++report->errors;
+      return steps;
+    }
+  }
+  return steps;
+}
+
+static void fat_fsck_scan_dir(const char *path, unsigned depth, struct fat_fsck_report *report) {
+  struct fat_node_info entries[16];
+  size_t count = 0;
+  size_t i;
+  int rc;
+
+  if (depth > 3U) {
+    ++report->warnings;
+    return;
+  }
+  rc = fat_list_directory(path, entries, sizeof(entries) / sizeof(entries[0]), &count);
+  if (rc != MYV_EOK) {
+    ++report->errors;
+    return;
+  }
+
+  for (i = 0; i < count; ++i) {
+    if (entries[i].name[0] == '\0') {
+      ++report->errors;
+      continue;
+    }
+    if (entries[i].is_dir) {
+      ++report->dir_count;
+      report->reachable_clusters += fat_cluster_chain_length(entries[i].first_cluster, report);
+      fat_fsck_scan_dir(entries[i].path, depth + 1U, report);
+    } else {
+      ++report->file_count;
+      report->reachable_clusters += fat_cluster_chain_length(entries[i].first_cluster, report);
+    }
+  }
+}
+
+void fat_print_fsck(void) {
+  struct fat_fsck_report report;
+  uint32_t cluster;
+
+  memset(&report, 0, sizeof(report));
+
+  log_printf("fsck report (detect-only):\n");
+  if (!g_fat_info.mounted) {
+    log_printf("  status=not-mounted last_error=%lu (%s)\n",
+               (uint64_t)g_fat_info.last_error,
+               error_string(g_fat_info.last_error));
+    log_printf("  note: no auto-repair is provided in this stage\n");
+    return;
+  }
+
+  log_printf("  bpb: bytes_per_sector=%lu sectors_per_cluster=%lu reserved=%lu fats=%lu fat_size=%lu root_cluster=%lu total_sectors=%lu\n",
+             (uint64_t)g_fat_info.bytes_per_sector,
+             (uint64_t)g_fat_info.sectors_per_cluster,
+             (uint64_t)g_fat_info.reserved_sectors,
+             (uint64_t)g_fat_info.fat_count,
+             (uint64_t)g_fat_info.fat_size_sectors,
+             (uint64_t)g_fat_info.root_cluster,
+             (uint64_t)g_fat_info.total_sectors);
+  if (g_fat_info.bytes_per_sector != FAT_SECTOR_SIZE ||
+      g_fat_info.sectors_per_cluster == 0U ||
+      g_fat_info.root_cluster < 2U) {
+    ++report.errors;
+  }
+
+  for (cluster = 2U; cluster < g_fat_info.cluster_count + 2U; ++cluster) {
+    int fat_rc = MYV_EOK;
+    uint32_t next = fat_next_cluster(cluster, &fat_rc);
+    if (fat_rc != MYV_EOK) {
+      ++report.errors;
+      continue;
+    }
+    if (next == FAT_INVALID_CLUSTER) {
+      continue;
+    }
+    if (next == 0U) {
+      ++report.free_clusters;
+    } else if (next == 0x0ffffff7UL) {
+      ++report.bad_clusters;
+      ++report.warnings;
+    } else if (next >= FAT_CLUSTER_END) {
+      ++report.end_markers;
+      ++report.used_clusters;
+    } else if (next < 2U || next >= g_fat_info.cluster_count + 2U) {
+      ++report.errors;
+    } else {
+      ++report.used_clusters;
+    }
+  }
+
+  log_printf("  fat: readable=yes used=%lu free=%lu bad=%lu reserved=%lu end_markers=%lu\n",
+             (uint64_t)report.used_clusters,
+             (uint64_t)report.free_clusters,
+             (uint64_t)report.bad_clusters,
+             (uint64_t)report.reserved_clusters,
+             (uint64_t)report.end_markers);
+
+  if (fat_check_required_layout() != MYV_EOK) {
+    ++report.errors;
+  }
+  report.dir_count = 1;
+  report.reachable_clusters += fat_cluster_chain_length(g_fat_info.root_cluster, &report);
+  fat_fsck_scan_dir("/", 0U, &report);
+
+  log_printf("  directories: root_entries=%lu required_dirs(/bin,/etc,/tmp)=%s scanned_dirs=%lu scanned_files=%lu\n",
+             (uint64_t)g_fat_info.root_entries,
+             g_fat_info.required_layout_ok ? "ok" : "missing",
+             (uint64_t)report.dir_count,
+             (uint64_t)report.file_count);
+  log_printf("  cluster usage: reachable=%lu total_data_clusters=%lu\n",
+             (uint64_t)report.reachable_clusters,
+             (uint64_t)g_fat_info.cluster_count);
+  log_printf("  result: warnings=%lu errors=%lu\n",
+             (uint64_t)report.warnings,
+             (uint64_t)report.errors);
+  log_printf("  note: fsck is detect-only in stage 6.4; no automatic repair or write-back is performed\n");
+}
+
+

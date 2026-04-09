@@ -4,9 +4,15 @@ ELF := $(BUILD_DIR)/$(PROJECT).elf
 MAP := $(BUILD_DIR)/$(PROJECT).map
 DISK_IMG := $(BUILD_DIR)/disk64.img
 USER_BUILD_DIR := $(BUILD_DIR)/user
-USER_APP := pcdemo
-USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
-USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
+USER_EMBED_APP := pcdemo
+USER_FS_APPS := ush hello pcdemo
+USER_FS_ELFS := $(addprefix $(USER_BUILD_DIR)/,$(addsuffix .elf,$(USER_FS_APPS)))
+USER_EMBED_ELF := $(USER_BUILD_DIR)/$(USER_EMBED_APP).elf
+USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_EMBED_APP)_embed.o
+USER_COMMON_C_OBJS := $(USER_BUILD_DIR)/common/user/lib/syscall.o $(USER_BUILD_DIR)/common/user/lib/printf.o
+USER_COMMON_ASM_OBJS := $(USER_BUILD_DIR)/common/user/lib/start.o
+USER_COMMON_OBJS := $(USER_COMMON_C_OBJS) $(USER_COMMON_ASM_OBJS)
+USER_APP_OBJS := $(addprefix $(USER_BUILD_DIR)/apps/,$(addsuffix .o,$(USER_FS_APPS)))
 
 CROSS ?= riscv64-linux-gnu-
 CC := $(CROSS)gcc
@@ -54,19 +60,9 @@ ASM_SRCS := \
 	kernel/boot/trap_entry.S \
 	kernel/proc/user_enter.S
 
-USER_C_SRCS := \
-	user/apps/$(USER_APP).c \
-	user/lib/syscall.c \
-	user/lib/printf.c
-
-USER_ASM_SRCS := \
-	user/lib/start.S
-
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(USER_EMBED_OBJ)
-USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
-	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
 
 QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
 	-drive file=$(DISK_IMG),if=none,format=raw,id=vd0 \
@@ -77,20 +73,20 @@ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
 
 all: $(ELF) $(DISK_IMG)
 
-$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
-	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
+$(ELF): $(OBJS) linker.ld $(USER_FS_ELFS) | $(BUILD_DIR)
+	$(LD) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
 
-$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
-	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
+$(USER_BUILD_DIR)/%.elf: $(USER_BUILD_DIR)/apps/%.o $(USER_COMMON_OBJS) user/linker.ld | $(USER_BUILD_DIR)
+	$(LD) $(USER_CFLAGS) $< $(USER_COMMON_OBJS) $(USER_LDFLAGS) -o $@
 
-$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
+$(USER_EMBED_OBJ): $(USER_EMBED_ELF) | $(USER_BUILD_DIR)
 	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
 		--rename-section .data=.data.uapp,alloc,load,data,contents \
 		$< $@
 
-$(DISK_IMG): host-tools/make_fat32_layout.py | $(BUILD_DIR)
+$(DISK_IMG): host-tools/make_fat32_layout.py $(USER_FS_ELFS) | $(BUILD_DIR)
 	truncate -s 64M $@
-	$(PYTHON) host-tools/make_fat32_layout.py $@
+	$(PYTHON) host-tools/make_fat32_layout.py $@ $(USER_FS_ELFS)
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -100,11 +96,15 @@ $(BUILD_DIR)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(USER_BUILD_DIR)/%.o: %.c
+$(USER_BUILD_DIR)/apps/%.o: user/apps/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(USER_BUILD_DIR)/%.o: %.S
+$(USER_BUILD_DIR)/common/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_BUILD_DIR)/common/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 

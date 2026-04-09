@@ -35,9 +35,12 @@ struct fat_node_info {
 
 void fat_init(void);
 void fat_print_info(void);
+void fat_print_fsck(void);
 const struct fat_info *fat_get_info(void);
 int fat_lookup_path(const char *path, struct fat_node_info *out);
 int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count);
 int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size);
 
 #endif
+
+
