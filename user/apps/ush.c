@@ -96,8 +96,8 @@ static void ush_prompt(void) {
 }
 
 static void ush_help(void) {
-  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck halt exit\n");
-  printf("notes: current stage keeps / as the only working directory and /bin stores runnable ELF files\n");
+  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev halt exit\n");
+  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and netdev is inspect-only\n");
 }
 
 int main(void) {
@@ -177,6 +177,14 @@ int main(void) {
       }
       if (ush_streq(cmd, "fsck")) {
         (void)user_fsck();
+        continue;
+      }
+      if (ush_streq(cmd, "devplan")) {
+        (void)user_devplan();
+        continue;
+      }
+      if (ush_streq(cmd, "netdev")) {
+        (void)user_netdev();
         continue;
       }
       if (ush_streq(cmd, "halt")) {

@@ -100,3 +100,11 @@ void user_shutdown(void) {
   for (;;) {
   }
 }
+
+int user_devplan(void) {
+  return (int)user_syscall3(USER_SYS_DEVPLAN, 0, 0, 0);
+}
+
+int user_netdev(void) {
+  return (int)user_syscall3(USER_SYS_NETDEV, 0, 0, 0);
+}

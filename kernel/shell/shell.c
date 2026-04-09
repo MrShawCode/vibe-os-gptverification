@@ -1,11 +1,13 @@
 #include "block.h"
 #include "clock.h"
 #include "console.h"
+#include "device.h"
 #include "fat32.h"
 #include "heap.h"
 #include "irq.h"
 #include "log.h"
 #include "mm.h"
+#include "net.h"
 #include "paging.h"
 #include "proc.h"
 #include "sbi.h"
@@ -48,6 +50,8 @@ static void cmd_mounts(struct shell_context *ctx);
 static void cmd_tree(struct shell_context *ctx);
 static void cmd_uappinfo(struct shell_context *ctx);
 static void cmd_loadtest(struct shell_context *ctx);
+static void cmd_devplan(struct shell_context *ctx);
+static void cmd_netdev(struct shell_context *ctx);
 
 static const struct shell_command g_commands[] = {
     {"help", "show available kernel shell commands", cmd_help},
@@ -61,7 +65,7 @@ static const struct shell_command g_commands[] = {
     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
-    {"psmodel", "show the fork+semaphore process model summary", cmd_psmodel},
+    {"psmodel", "show the process/user-shell execution model summary", cmd_psmodel},
     {"ps", "show idle, kernel, and user execution entities", cmd_ps},
     {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
     {"blkstat", "show virtio-blk init status, fixed 64 MiB disk, and storage layering summary", cmd_blkstat},
@@ -69,7 +73,9 @@ static const struct shell_command g_commands[] = {
     {"mounts", "show active VFS mount point, fs type, and root vnode summary", cmd_mounts},
     {"tree", "show the root VFS tree and the preloaded image files/directories", cmd_tree},
     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
-    {"loadtest", "load the embedded pcdemo ELF, run fork+semaphore producer-consumer demo, and return", cmd_loadtest},
+    {"loadtest", "load /bin/pcdemo.elf from the filesystem and run the producer-consumer demo", cmd_loadtest},
+    {"devplan", "show device layering, registry design, and module responsibility summary", cmd_devplan},
+    {"netdev", "show the registered virtio-net device object and init summary", cmd_netdev},
 };
 
 static void shell_prompt(void) {
@@ -190,6 +196,17 @@ static void cmd_uappinfo(struct shell_context *ctx) {
 static void cmd_loadtest(struct shell_context *ctx) {
   (void)ctx;
   proc_run_loadtest();
+}
+
+static void cmd_devplan(struct shell_context *ctx) {
+  (void)ctx;
+  devmgr_print_plan();
+  devmgr_print_registry();
+}
+
+static void cmd_netdev(struct shell_context *ctx) {
+  (void)ctx;
+  net_print_status();
 }
 
 static void execute_command(struct shell_context *ctx, const char *line) {

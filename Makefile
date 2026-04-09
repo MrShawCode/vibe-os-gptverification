@@ -43,8 +43,10 @@ C_SRCS := \
 	kernel/hal/panic.c \
 	kernel/hal/sbi.c \
 	kernel/hal/trap.c \
+	kernel/dev/device.c \
 	kernel/dev/platform_irq.c \
 	kernel/dev/virtio_blk.c \
+	kernel/dev/virtio_net.c \
 	kernel/fs/fat32.c \
 	kernel/fs/vfs.c \
 	kernel/mm/heap.c \
@@ -67,6 +69,8 @@ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
 QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
 	-drive file=$(DISK_IMG),if=none,format=raw,id=vd0 \
 	-device virtio-blk-device,drive=vd0 \
+	-netdev user,id=net0 \
+	-device virtio-net-device,netdev=net0 \
 	-kernel $(ELF)
 
 .PHONY: all run clean cscope

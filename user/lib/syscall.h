@@ -23,6 +23,8 @@
 #define USER_SYS_RUN 18UL
 #define USER_SYS_FSCK 19UL
 #define USER_SYS_SHUTDOWN 20UL
+#define USER_SYS_DEVPLAN 21UL
+#define USER_SYS_NETDEV 22UL
 
 #define USER_SLEEP_TICKS_PER_SECOND 10UL
 
@@ -48,6 +50,8 @@ int user_cat(const char *path);
 int user_run(const char *path);
 int user_fsck(void);
 void user_shutdown(void);
+int user_devplan(void);
+int user_netdev(void);
 int printf(const char *fmt, ...);
 
 #endif

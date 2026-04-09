@@ -3,11 +3,13 @@
 #include "clock.h"
 #include "console.h"
 #include "debug.h"
+#include "device.h"
 #include "fat32.h"
 #include "heap.h"
 #include "irq.h"
 #include "log.h"
 #include "mm.h"
+#include "net.h"
 #include "paging.h"
 #include "proc.h"
 #include "shell.h"
@@ -18,7 +20,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
   console_init();
   log_init();
 
-  log_printf("MyVibeOS stage6.4 booting via OpenSBI console\n");
+  log_printf("MyVibeOS stage7.1 booting via OpenSBI console\n");
   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
 
@@ -28,6 +30,8 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
   paging_enable();
   heap_init();
   blk_init();
+  devmgr_init();
+  net_init();
   fat_init();
   vfs_init();
   proc_init();

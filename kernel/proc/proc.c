@@ -2,11 +2,13 @@
 #include "console.h"
 #include "csr.h"
 #include "debug.h"
+#include "device.h"
 #include "error.h"
 #include "fat32.h"
 #include "heap.h"
 #include "log.h"
 #include "mm.h"
+#include "net.h"
 #include "paging.h"
 #include "proc.h"
 #include "sbi.h"
@@ -38,6 +40,8 @@
 #define PROC_SYSCALL_RUN 18UL
 #define PROC_SYSCALL_FSCK 19UL
 #define PROC_SYSCALL_SHUTDOWN 20UL
+#define PROC_SYSCALL_DEVPLAN 21UL
+#define PROC_SYSCALL_NETDEV 22UL
 
 #define ELF_PF_X 1UL
 #define ELF_PF_R 4UL
@@ -740,10 +744,9 @@ void proc_init(void) {
 }
 void proc_print_model(void) {
   log_printf("process model:\n");
-  log_printf("  boot path: blk -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
-  log_printf("  shell model: builtins ls/cat/run/fsck/halt; kernel shell remains fallback-only\n");
-  log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");
-  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
+  log_printf("  boot path: blk -> devmgr -> virtio-net register -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
+  log_printf("  shell model: builtins ls/cat/run/fsck/devplan/netdev/halt; kernel shell remains fallback-only\n");
+  log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
              g_current->pid, g_current->name, proc_state_name(g_current->state));
 }
 
@@ -1196,6 +1199,21 @@ int proc_handle_user_trap(struct trap_frame *frame) {
     return 1;
   }
 
+  if (syscall_nr == PROC_SYSCALL_DEVPLAN) {
+    frame->sepc += 4;
+    devmgr_print_plan();
+    devmgr_print_registry();
+    frame->gpr[10] = 0;
+    return 1;
+  }
+
+  if (syscall_nr == PROC_SYSCALL_NETDEV) {
+    frame->sepc += 4;
+    net_print_status();
+    frame->gpr[10] = 0;
+    return 1;
+  }
+
   if (syscall_nr == PROC_SYSCALL_SHUTDOWN) {
     frame->sepc += 4;
     log_printf("shutdown requested from user space\n");
@@ -1215,6 +1233,10 @@ const struct process *proc_current(void) {
 const struct proc_model_info *proc_model_info(void) {
   return &g_proc_model;
 }
+
+
+
+
 
 
 
