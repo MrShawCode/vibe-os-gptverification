@@ -1,0 +1,404 @@
+From 1b2a39654a665450bf6e06bfbbddf31f496c4e9a Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Wed, 8 Apr 2026 00:30:06 +0800
+Subject: [PATCH] 4.2
+
+---
+ Makefile              | 45 +++++++++++++++++++++++++++++---
+ kernel/include/uapp.h |  6 +++++
+ kernel/main.c         |  2 +-
+ kernel/shell/shell.c  |  8 ++++++
+ kernel/uapp/uapp.c    | 60 +++++++++++++++++++++++++++++++++++++++++++
+ user/apps/hello.c     |  6 +++++
+ user/lib/printf.c     | 18 +++++++++++++
+ user/lib/start.S      | 11 ++++++++
+ user/lib/syscall.c    | 24 +++++++++++++++++
+ user/lib/syscall.h    | 14 ++++++++++
+ user/linker.ld        | 27 +++++++++++++++++++
+ 11 files changed, 217 insertions(+), 4 deletions(-)
+ create mode 100644 kernel/include/uapp.h
+ create mode 100644 kernel/uapp/uapp.c
+ create mode 100644 user/apps/hello.c
+ create mode 100644 user/lib/printf.c
+ create mode 100644 user/lib/start.S
+ create mode 100644 user/lib/syscall.c
+ create mode 100644 user/lib/syscall.h
+ create mode 100644 user/linker.ld
+
+diff --git a/Makefile b/Makefile
+index 5be675a..0b0bfd8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,11 +2,15 @@ PROJECT := MyVibeOS
+ BUILD_DIR := build
+ ELF := $(BUILD_DIR)/$(PROJECT).elf
+ MAP := $(BUILD_DIR)/$(PROJECT).map
++USER_BUILD_DIR := $(BUILD_DIR)/user
++USER_ELF := $(USER_BUILD_DIR)/hello.elf
++USER_EMBED_OBJ := $(USER_BUILD_DIR)/hello_embed.o
+ 
+ CROSS ?= riscv64-linux-gnu-
+ CC := $(CROSS)gcc
+ LD := $(CC)
+ OBJDUMP := $(CROSS)objdump
++OBJCOPY := $(CROSS)objcopy
+ 
+ QEMU ?= qemu-system-riscv64
+ 
+@@ -14,6 +18,10 @@ CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
+ 	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
+ 	-nostdlib -nostartfiles -Ikernel/include
+ LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
++USER_CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
++	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
++	-nostdlib -nostartfiles -Iuser/lib
++USER_LDFLAGS := -nostdlib -nostartfiles -static -Wl,--build-id=none -T user/linker.ld
+ 
+ C_SRCS := \
+ 	kernel/main.c \
+@@ -32,14 +40,26 @@ C_SRCS := \
+ 	kernel/mm/paging.c \
+ 	kernel/proc/proc.c \
+ 	kernel/shell/shell.c \
++	kernel/uapp/uapp.c \
+ 	kernel/utils/string.c
+ 
+ ASM_SRCS := \
+ 	kernel/boot/start.S \
+ 	kernel/boot/trap_entry.S
+ 
++USER_C_SRCS := \
++	user/apps/hello.c \
++	user/lib/syscall.c \
++	user/lib/printf.c
++
++USER_ASM_SRCS := \
++	user/lib/start.S
++
+ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
+-	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS))
++	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
++	$(USER_EMBED_OBJ)
++USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
++	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
+ 
+ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
+ 
+@@ -47,8 +67,16 @@ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF
+ 
+ all: $(ELF)
+ 
+-$(ELF): $(OBJS) linker.ld | $(BUILD_DIR)
+-	$(LD) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
++$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
++	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
++
++$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
++	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
++
++$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
++	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
++		--rename-section .data=.data.uapp,alloc,load,data,contents \
++		$< $@
+ 
+ $(BUILD_DIR)/%.o: %.c
+ 	@mkdir -p $(dir $@)
+@@ -58,9 +86,20 @@ $(BUILD_DIR)/%.o: %.S
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(CFLAGS) -c $< -o $@
+ 
++$(USER_BUILD_DIR)/%.o: %.c
++	@mkdir -p $(dir $@)
++	$(CC) $(USER_CFLAGS) -c $< -o $@
++
++$(USER_BUILD_DIR)/%.o: %.S
++	@mkdir -p $(dir $@)
++	$(CC) $(USER_CFLAGS) -c $< -o $@
++
+ $(BUILD_DIR):
+ 	@mkdir -p $(BUILD_DIR)
+ 
++$(USER_BUILD_DIR):
++	@mkdir -p $(USER_BUILD_DIR)
++
+ run: $(ELF)
+ 	$(QEMU) $(QEMUFLAGS)
+ 
+diff --git a/kernel/include/uapp.h b/kernel/include/uapp.h
+new file mode 100644
+index 0000000..e5221b8
+--- /dev/null
++++ b/kernel/include/uapp.h
+@@ -0,0 +1,6 @@
++#ifndef MYVIBEOS_UAPP_H
++#define MYVIBEOS_UAPP_H
++
++void uapp_print_info(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/main.c b/kernel/main.c
+index eddbfd1..48b0340 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -15,7 +15,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage4.1 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage4.2 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index ddf8cfc..3ba2db5 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -10,6 +10,7 @@
+ #include "shell.h"
+ #include "string.h"
+ #include "trap.h"
++#include "uapp.h"
+ 
+ #define SHELL_INPUT_CAPACITY 128
+ 
+@@ -36,6 +37,7 @@ static void cmd_simplememtest(struct shell_context *ctx);
+ static void cmd_paging(struct shell_context *ctx);
+ static void cmd_heaptest(struct shell_context *ctx);
+ static void cmd_psmodel(struct shell_context *ctx);
++static void cmd_uappinfo(struct shell_context *ctx);
+ 
+ static const struct shell_command g_commands[] = {
+     {"help", "show available kernel shell commands", cmd_help},
+@@ -50,6 +52,7 @@ static const struct shell_command g_commands[] = {
+     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
+     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
+     {"psmodel", "show the first-version process model summary", cmd_psmodel},
++    {"uappinfo", "show the embedded hello-world user ELF summary", cmd_uappinfo},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -133,6 +136,11 @@ static void cmd_psmodel(struct shell_context *ctx) {
+   proc_print_model();
+ }
+ 
++static void cmd_uappinfo(struct shell_context *ctx) {
++  (void)ctx;
++  uapp_print_info();
++}
++
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+ 
+diff --git a/kernel/uapp/uapp.c b/kernel/uapp/uapp.c
+new file mode 100644
+index 0000000..d809778
+--- /dev/null
++++ b/kernel/uapp/uapp.c
+@@ -0,0 +1,60 @@
++#include "log.h"
++#include "paging.h"
++#include "uapp.h"
++
++struct elf64_ehdr {
++  unsigned char e_ident[16];
++  uint16_t e_type;
++  uint16_t e_machine;
++  uint32_t e_version;
++  uint64_t e_entry;
++  uint64_t e_phoff;
++  uint64_t e_shoff;
++  uint32_t e_flags;
++  uint16_t e_ehsize;
++  uint16_t e_phentsize;
++  uint16_t e_phnum;
++  uint16_t e_shentsize;
++  uint16_t e_shnum;
++  uint16_t e_shstrndx;
++};
++
++extern const uint8_t _binary_build_user_hello_elf_start[];
++extern const uint8_t _binary_build_user_hello_elf_end[];
++
++static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
++  if (size < sizeof(struct elf64_ehdr)) {
++    return 0;
++  }
++  return ehdr->e_ident[0] == 0x7f &&
++         ehdr->e_ident[1] == 'E' &&
++         ehdr->e_ident[2] == 'L' &&
++         ehdr->e_ident[3] == 'F';
++}
++
++void uapp_print_info(void) {
++  const uint8_t *start = _binary_build_user_hello_elf_start;
++  const uint8_t *end = _binary_build_user_hello_elf_end;
++  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)start;
++  uint64_t size = (uint64_t)(uintptr_t)(end - start);
++
++  log_printf("embedded user app:\n");
++  log_printf("  name=hello\n");
++  log_printf("  source=user/apps/hello.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
++  log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
++  log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
++             (uint64_t)(uintptr_t)start, (uint64_t)(uintptr_t)end, size);
++
++  if (!uapp_has_valid_elf(ehdr, size)) {
++    log_printf("  elf status=invalid or truncated\n");
++    return;
++  }
++
++  log_printf("  elf: class=%lu data=%lu machine=0x%lx type=0x%lx phnum=%lu shnum=%lu\n",
++             (uint64_t)ehdr->e_ident[4], (uint64_t)ehdr->e_ident[5],
++             (uint64_t)ehdr->e_machine, (uint64_t)ehdr->e_type,
++             (uint64_t)ehdr->e_phnum, (uint64_t)ehdr->e_shnum);
++  log_printf("  expected entry=0x%lx future load_base=0x%lx future user_stack_top=0x%lx\n",
++             ehdr->e_entry, (uint64_t)PAGING_USER_LOAD_BASE, (uint64_t)PAGING_USER_STACK_TOP);
++  log_printf("  stage boundary: this step only embeds and describes the ELF; it does not load or execute it yet\n");
++}
+\ No newline at end of file
+diff --git a/user/apps/hello.c b/user/apps/hello.c
+new file mode 100644
+index 0000000..f890203
+--- /dev/null
++++ b/user/apps/hello.c
+@@ -0,0 +1,6 @@
++#include "syscall.h"
++
++int main(void) {
++  printf("hello world\n");
++  return 0;
++}
+\ No newline at end of file
+diff --git a/user/lib/printf.c b/user/lib/printf.c
+new file mode 100644
+index 0000000..8b00645
+--- /dev/null
++++ b/user/lib/printf.c
+@@ -0,0 +1,18 @@
++#include "syscall.h"
++
++static unsigned long user_strlen(const char *s) {
++  unsigned long n = 0;
++  while (s[n] != '\0') {
++    ++n;
++  }
++  return n;
++}
++
++int printf(const char *fmt, ...) {
++  va_list args;
++  (void)args;
++
++  va_start(args, fmt);
++  va_end(args);
++  return (int)user_write(1, fmt, user_strlen(fmt));
++}
+\ No newline at end of file
+diff --git a/user/lib/start.S b/user/lib/start.S
+new file mode 100644
+index 0000000..3eca4e8
+--- /dev/null
++++ b/user/lib/start.S
+@@ -0,0 +1,11 @@
++    .section .text.start
++    .globl _start
++    .extern main
++    .extern user_exit
++
++_start:
++    call main
++    mv a0, a0
++    call user_exit
++1:
++    j 1b
+\ No newline at end of file
+diff --git a/user/lib/syscall.c b/user/lib/syscall.c
+new file mode 100644
+index 0000000..539c132
+--- /dev/null
++++ b/user/lib/syscall.c
+@@ -0,0 +1,24 @@
++#include "syscall.h"
++
++long user_syscall3(unsigned long num, unsigned long arg0, unsigned long arg1, unsigned long arg2) {
++  register unsigned long a0 __asm__("a0") = arg0;
++  register unsigned long a1 __asm__("a1") = arg1;
++  register unsigned long a2 __asm__("a2") = arg2;
++  register unsigned long a7 __asm__("a7") = num;
++
++  __asm__ volatile("ecall"
++                   : "+r"(a0)
++                   : "r"(a1), "r"(a2), "r"(a7)
++                   : "memory");
++  return (long)a0;
++}
++
++long user_write(int fd, const void *buf, unsigned long len) {
++  return user_syscall3(USER_SYS_WRITE, (unsigned long)fd, (unsigned long)buf, len);
++}
++
++void user_exit(int code) {
++  user_syscall3(USER_SYS_EXIT, (unsigned long)code, 0, 0);
++  for (;;) {
++  }
++}
+\ No newline at end of file
+diff --git a/user/lib/syscall.h b/user/lib/syscall.h
+new file mode 100644
+index 0000000..da9a0dd
+--- /dev/null
++++ b/user/lib/syscall.h
+@@ -0,0 +1,14 @@
++#ifndef MYVIBEOS_USER_SYSCALL_H
++#define MYVIBEOS_USER_SYSCALL_H
++
++#include <stdarg.h>
++
++#define USER_SYS_WRITE 1UL
++#define USER_SYS_EXIT  2UL
++
++long user_syscall3(unsigned long num, unsigned long arg0, unsigned long arg1, unsigned long arg2);
++long user_write(int fd, const void *buf, unsigned long len);
++void user_exit(int code);
++int printf(const char *fmt, ...);
++
++#endif
+\ No newline at end of file
+diff --git a/user/linker.ld b/user/linker.ld
+new file mode 100644
+index 0000000..4684a84
+--- /dev/null
++++ b/user/linker.ld
+@@ -0,0 +1,27 @@
++OUTPUT_ARCH(riscv)
++ENTRY(_start)
++
++SECTIONS
++{
++  . = 0x40000000;
++
++  .text : ALIGN(4K) {
++    *(.text.start)
++    *(.text .text.*)
++  }
++
++  .rodata : ALIGN(16) {
++    *(.rodata .rodata.*)
++  }
++
++  .data : ALIGN(16) {
++    *(.data .data.*)
++    *(.sdata .sdata.*)
++  }
++
++  .bss : ALIGN(16) {
++    *(.sbss .sbss.*)
++    *(.bss .bss.*)
++    *(COMMON)
++  }
++}
+\ No newline at end of file
+-- 
+2.34.1
+

@@ -3,6 +3,10 @@ MyVibeOS
 MyVibeOS is a teaching-oriented RISC-V monolithic kernel project targeting
 QEMU `riscv64 virt` with the boot flow fixed as `OpenSBI -> S-mode kernel`.
 
+The OS is developed by using GPT-5.4, the prompts used on building this OS
+can be found in prompts/. The prompts are written in Chinese, you can translate
+them into any language at ease by using AI.
+
 Stage 1 goals:
 - boot a minimal S-mode kernel through OpenSBI
 - route console input/output, shell I/O, logs, and panic output through SBI

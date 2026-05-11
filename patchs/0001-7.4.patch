@@ -1,0 +1,488 @@
+From 6c11fa3a81ecd7bc2d54d3f8f774d8c31b5ca25a Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Thu, 9 Apr 2026 14:16:02 +0800
+Subject: [PATCH] 7.4
+
+---
+ kernel/dev/device.c            | 36 ++++++++++++++++++++++++++++-
+ kernel/dev/platform_irq.c      | 29 ++++++++---------------
+ kernel/dev/virtio_blk.c        | 19 +++++++--------
+ kernel/dev/virtio_net.c        | 42 +++++++++++++++++++++++++---------
+ kernel/include/device.h        |  2 ++
+ kernel/include/net.h           |  2 ++
+ kernel/include/platform_virt.h | 32 ++++++++++++++++++++++++++
+ kernel/proc/proc.c             | 20 +++++++++++++++-
+ kernel/shell/shell.c           | 16 +++++++++++++
+ user/apps/ush.c                | 12 ++++++++--
+ user/lib/syscall.c             |  8 +++++++
+ user/lib/syscall.h             |  4 ++++
+ 12 files changed, 177 insertions(+), 45 deletions(-)
+ create mode 100644 kernel/include/platform_virt.h
+
+diff --git a/kernel/dev/device.c b/kernel/dev/device.c
+index c737f92..97a54bd 100644
+--- a/kernel/dev/device.c
++++ b/kernel/dev/device.c
+@@ -2,6 +2,7 @@
+ 
+ #include "error.h"
+ #include "log.h"
++#include "platform_virt.h"
+ #include "string.h"
+ 
+ static struct device_registry_info g_registry;
+@@ -86,6 +87,39 @@ void devmgr_print_registry(void) {
+   }
+ }
+ 
++void devmgr_print_diag(void) {
++  log_printf("device diagnostics:\n");
++  log_printf("  platform=qemu-riscv64-virt fixed-probe-window=[0x%lx,0x%lx) slots=%lu step=0x%lx\n",
++             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE,
++             (uint64_t)(QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE +
++                        QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT * QEMU_VIRT_VIRTIO_MMIO_STEP),
++             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT,
++             (uint64_t)QEMU_VIRT_VIRTIO_MMIO_STEP);
++  log_printf("  plic layout: base=0x%lx enable=0x%lx claim=0x%lx threshold=0x%lx s_context=%lu\n",
++             (uint64_t)QEMU_VIRT_PLIC_BASE,
++             (uint64_t)QEMU_VIRT_PLIC_ENABLE_REG,
++             (uint64_t)QEMU_VIRT_PLIC_CLAIM_REG,
++             (uint64_t)QEMU_VIRT_PLIC_THRESHOLD_REG,
++             (uint64_t)QEMU_VIRT_PLIC_SMODE_CONTEXT);
++  log_printf("  registry: initialized=%s count=%lu net_count=%lu\n",
++             g_registry.initialized ? "yes" : "no",
++             (uint64_t)g_registry.count,
++             (uint64_t)g_registry.net_count);
++  devmgr_print_registry();
++}
++
++void devmgr_print_future(void) {
++  log_printf("device/net future plan:\n");
++  log_printf("  platform constants: keep qemu virt MMIO/IRQ/PLIC constants in one platform header instead of per-driver literals\n");
++  log_printf("  DTB parsing boundary: stage today still uses fixed qemu virt values, but parsed DTB results should flow into one platform descriptor object\n");
++  log_printf("  multi-device growth: registry must evolve from one fixed table into per-bus discovery results plus stable device ids\n");
++  log_printf("  multi-net growth: net stack needs an interface object per NIC with ifindex, flags, MTU, addresses, and queue bindings\n");
++  log_printf("  loopback growth: add a synthetic net device class that bypasses virtio but shares the same upper stack contract\n");
++  log_printf("  virtio growth: split common virtio transport helpers from blk/net frontends so future virtio-console/gpu/input can reuse them\n");
++  log_printf("  protocol growth: TCP/DHCP/DNS need packet buffer ownership, timers, retransmission state, routing, and socket/session abstractions\n");
++  log_printf("  fault reporting: move from printable summaries only to structured error/fault snapshots with last_error, fault_stage, and recovery policy\n");
++}
++
+ const struct device_registry_info *devmgr_get_info(void) {
+   return &g_registry;
+-}
++}
+diff --git a/kernel/dev/platform_irq.c b/kernel/dev/platform_irq.c
+index d195d5b..5273d4f 100644
+--- a/kernel/dev/platform_irq.c
++++ b/kernel/dev/platform_irq.c
+@@ -1,18 +1,9 @@
+ #include "error.h"
+ #include "log.h"
++#include "platform_virt.h"
+ #include "platform_irq.h"
+ 
+ #define PLATFORM_IRQ_MAX 16U
+-#define PLIC_BASE 0x0c000000UL
+-#define PLIC_PRIORITY_BASE (PLIC_BASE + 0x000000UL)
+-#define PLIC_ENABLE_BASE   (PLIC_BASE + 0x002000UL)
+-#define PLIC_CONTEXT_BASE  (PLIC_BASE + 0x200000UL)
+-#define PLIC_SMODE_CONTEXT 1UL
+-#define PLIC_ENABLE_STRIDE 0x80UL
+-#define PLIC_CONTEXT_STRIDE 0x1000UL
+-#define PLIC_THRESHOLD_REG (PLIC_CONTEXT_BASE + PLIC_SMODE_CONTEXT * PLIC_CONTEXT_STRIDE + 0x0UL)
+-#define PLIC_CLAIM_REG     (PLIC_CONTEXT_BASE + PLIC_SMODE_CONTEXT * PLIC_CONTEXT_STRIDE + 0x4UL)
+-#define PLIC_ENABLE_REG    (PLIC_ENABLE_BASE + PLIC_SMODE_CONTEXT * PLIC_ENABLE_STRIDE)
+ 
+ static uint8_t g_enabled[PLATFORM_IRQ_MAX + 1U];
+ static uint64_t g_claim_count;
+@@ -32,7 +23,7 @@ static void plic_write32(uint64_t addr, uint32_t value) {
+ }
+ 
+ static void plic_set_enable(unsigned irq, int enabled) {
+-  uint32_t bits = plic_read32(PLIC_ENABLE_REG);
++  uint32_t bits = plic_read32(QEMU_VIRT_PLIC_ENABLE_REG);
+   uint32_t mask = 1U << irq;
+ 
+   if (enabled) {
+@@ -40,7 +31,7 @@ static void plic_set_enable(unsigned irq, int enabled) {
+   } else {
+     bits &= ~mask;
+   }
+-  plic_write32(PLIC_ENABLE_REG, bits);
++  plic_write32(QEMU_VIRT_PLIC_ENABLE_REG, bits);
+ }
+ 
+ void platform_irq_init(void) {
+@@ -55,10 +46,10 @@ void platform_irq_init(void) {
+   g_last_complete = PLATFORM_IRQ_NONE;
+   g_initialized = 1;
+ 
+-  plic_write32(PLIC_ENABLE_REG, 0);
+-  plic_write32(PLIC_THRESHOLD_REG, 0);
++  plic_write32(QEMU_VIRT_PLIC_ENABLE_REG, 0);
++  plic_write32(QEMU_VIRT_PLIC_THRESHOLD_REG, 0);
+   for (i = 1; i <= PLATFORM_IRQ_MAX; ++i) {
+-    plic_write32(PLIC_PRIORITY_BASE + (uint64_t)i * 4UL, 1U);
++    plic_write32(QEMU_VIRT_PLIC_PRIORITY_BASE + (uint64_t)i * 4UL, 1U);
+   }
+ 
+   log_printf("platform irq ctrl: plic initialized for external IRQs only, lines=%lu context=s-mode/hart0\n",
+@@ -90,7 +81,7 @@ int platform_irq_disable(unsigned irq) {
+ }
+ 
+ uint32_t platform_irq_claim(void) {
+-  uint32_t irq = plic_read32(PLIC_CLAIM_REG);
++  uint32_t irq = plic_read32(QEMU_VIRT_PLIC_CLAIM_REG);
+   g_last_claim = irq == 0 ? PLATFORM_IRQ_NONE : irq;
+   ++g_claim_count;
+   return irq == 0 ? PLATFORM_IRQ_NONE : irq;
+@@ -98,7 +89,7 @@ uint32_t platform_irq_claim(void) {
+ 
+ void platform_irq_complete(uint32_t irq) {
+   if (irq != PLATFORM_IRQ_NONE) {
+-    plic_write32(PLIC_CLAIM_REG, irq);
++    plic_write32(QEMU_VIRT_PLIC_CLAIM_REG, irq);
+   }
+   g_last_complete = irq;
+   ++g_complete_count;
+@@ -110,8 +101,8 @@ void platform_irq_print_summary(void) {
+   log_printf("  initialized=%s lines=%lu enable_reg=0x%lx threshold=0x%lx\n",
+              g_initialized ? "yes" : "no",
+              (uint64_t)PLATFORM_IRQ_MAX,
+-             (uint64_t)PLIC_ENABLE_REG,
+-             (uint64_t)PLIC_THRESHOLD_REG);
++             (uint64_t)QEMU_VIRT_PLIC_ENABLE_REG,
++             (uint64_t)QEMU_VIRT_PLIC_THRESHOLD_REG);
+   log_printf("  claims=%lu completes=%lu\n", g_claim_count, g_complete_count);
+   if (g_last_claim == PLATFORM_IRQ_NONE) {
+     log_printf("  last_claim=none\n");
+diff --git a/kernel/dev/virtio_blk.c b/kernel/dev/virtio_blk.c
+index d5d0815..4f06a1c 100644
+--- a/kernel/dev/virtio_blk.c
++++ b/kernel/dev/virtio_blk.c
+@@ -1,12 +1,9 @@
+-#include "block.h"
+-#include "error.h"
+-#include "log.h"
+-#include "mm.h"
+-#include "string.h"
+-
+-#define VIRTIO_MMIO_FIRST_BASE 0x10001000UL
+-#define VIRTIO_MMIO_STEP 0x1000UL
+-#define VIRTIO_MMIO_SLOT_COUNT 8UL
++#include "block.h"
++#include "error.h"
++#include "log.h"
++#include "mm.h"
++#include "platform_virt.h"
++#include "string.h"
+ 
+ #define VIRTIO_MAGIC_VALUE 0x74726976UL
+ #define VIRTIO_VERSION_1 1UL
+@@ -134,8 +131,8 @@ static void blk_mark_failed(int code) {
+ static uint64_t blk_probe_slot_base(uint32_t *out_version, uint32_t *out_slot) {
+   uint32_t slot;
+ 
+-  for (slot = 0; slot < (uint32_t)VIRTIO_MMIO_SLOT_COUNT; ++slot) {
+-    uint64_t base = VIRTIO_MMIO_FIRST_BASE + (uint64_t)slot * VIRTIO_MMIO_STEP;
++  for (slot = 0; slot < (uint32_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT; ++slot) {
++    uint64_t base = qemu_virt_virtio_slot_base(slot);
+     uint32_t magic = blk_mmio_read32(base, VIRTIO_MMIO_MAGIC_VALUE);
+     uint32_t version = blk_mmio_read32(base, VIRTIO_MMIO_VERSION);
+     uint32_t device_id = blk_mmio_read32(base, VIRTIO_MMIO_DEVICE_ID);
+diff --git a/kernel/dev/virtio_net.c b/kernel/dev/virtio_net.c
+index a9f7df5..87019c2 100644
+--- a/kernel/dev/virtio_net.c
++++ b/kernel/dev/virtio_net.c
+@@ -4,14 +4,11 @@
+ #include "csr.h"
+ #include "device.h"
+ #include "mm.h"
+-#include "error.h"
+-#include "irq.h"
+-#include "log.h"
+-#include "string.h"
+-
+-#define VIRTIO_MMIO_FIRST_BASE 0x10001000UL
+-#define VIRTIO_MMIO_STEP 0x1000UL
+-#define VIRTIO_MMIO_SLOT_COUNT 8UL
++#include "error.h"
++#include "irq.h"
++#include "log.h"
++#include "platform_virt.h"
++#include "string.h"
+ 
+ #define VIRTIO_MAGIC_VALUE 0x74726976UL
+ #define VIRTIO_VERSION_1 1UL
+@@ -318,8 +315,8 @@ static void net_format_ipv4(char *dst, size_t cap, const uint8_t ip[4]) {
+ static uint64_t net_probe_slot_base(uint32_t *out_version, uint32_t *out_slot) {
+   uint32_t slot;
+ 
+-  for (slot = 0; slot < (uint32_t)VIRTIO_MMIO_SLOT_COUNT; ++slot) {
+-    uint64_t base = VIRTIO_MMIO_FIRST_BASE + (uint64_t)slot * VIRTIO_MMIO_STEP;
++  for (slot = 0; slot < (uint32_t)QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT; ++slot) {
++    uint64_t base = qemu_virt_virtio_slot_base(slot);
+     uint32_t magic = net_mmio_read32(base, VIRTIO_MMIO_MAGIC_VALUE);
+     uint32_t version = net_mmio_read32(base, VIRTIO_MMIO_VERSION);
+     uint32_t device_id = net_mmio_read32(base, VIRTIO_MMIO_DEVICE_ID);
+@@ -859,7 +856,7 @@ void net_init(void) {
+   g_net0.transport_version = version;
+   g_net0.slot_index = slot;
+   g_net0.mmio_base = base;
+-  g_net0.irq_line = (uint64_t)slot + 1UL;
++  g_net0.irq_line = qemu_virt_virtio_irq_line(slot);
+   net_copy(g_net0.ifname, sizeof(g_net0.ifname), "eth0");
+   net_copy(g_net0.device_name, sizeof(g_net0.device_name), "virtio-net0");
+   net_copy(g_net0.device_type, sizeof(g_net0.device_type), "virtio-net");
+@@ -1019,6 +1016,29 @@ void net_print_status(void) {
+              g_net0.last_ping_ok ? "yes" : "no");
+ }
+ 
++void net_print_diag(void) {
++  log_printf("network diagnostic summary:\n");
++  net_print_info();
++  net_print_status();
++  log_printf("  fault summary: last_event=%s last_irq=0x%lx tx_errors=%lu rx_errors=%lu\n",
++             g_net0.last_stack_event,
++             g_net0.last_irq_status,
++             g_net0.tx_errors,
++             g_net0.rx_errors);
++  log_printf("  boundary: driver owns virtqueue/MMIO/IRQ, stack owns ARP/IPv4/ICMP state, user space reaches it only via shell/syscalls\n");
++}
++
++void net_print_future(void) {
++  log_printf("network future plan:\n");
++  log_printf("  TCP: needs connection state tables, retransmit timers, sequence-space bookkeeping, and socket-like endpoints\n");
++  log_printf("  DHCP: needs lease state, option parsing, timer wheel integration, and interface reconfiguration hooks\n");
++  log_printf("  DNS: needs UDP request/reply path, resolver cache, retry policy, and user-facing name lookup abstraction\n");
++  log_printf("  multi-NIC: replace global net0 state with per-interface objects, routing choice, and per-queue diagnostics\n");
++  log_printf("  loopback: add a software-only iface that shares packet buffers and diagnostics with the same stack entry points\n");
++  log_printf("  packet buffers: graduate from one tx page + rx pages to owned packet buffers with lifecycle/accounting metadata\n");
++  log_printf("  fault model: add structured last_fault stage/code/detail fields so diagnostics do not depend only on log text\n");
++}
++
+ int net_configure_ipv4(const char *ifname, const char *ipv4, const char *netmask) {
+   uint8_t ip_bytes[4];
+   uint8_t mask_bytes[4];
+diff --git a/kernel/include/device.h b/kernel/include/device.h
+index df8f0a6..4f05823 100644
+--- a/kernel/include/device.h
++++ b/kernel/include/device.h
+@@ -33,6 +33,8 @@ void devmgr_init(void);
+ int devmgr_register(const struct myv_device *device, struct myv_device **out_registered);
+ void devmgr_print_plan(void);
+ void devmgr_print_registry(void);
++void devmgr_print_diag(void);
++void devmgr_print_future(void);
+ const struct device_registry_info *devmgr_get_info(void);
+ 
+ #endif
+diff --git a/kernel/include/net.h b/kernel/include/net.h
+index 2b5fa9f..b3e3c57 100644
+--- a/kernel/include/net.h
++++ b/kernel/include/net.h
+@@ -50,6 +50,8 @@ struct net_device_info {
+ void net_init(void);
+ void net_print_info(void);
+ void net_print_status(void);
++void net_print_diag(void);
++void net_print_future(void);
+ int net_configure_ipv4(const char *ifname, const char *ipv4, const char *netmask);
+ int net_ping(const char *dest_ipv4, uint32_t count);
+ const struct net_device_info *net_primary_info(void);
+diff --git a/kernel/include/platform_virt.h b/kernel/include/platform_virt.h
+new file mode 100644
+index 0000000..f33440e
+--- /dev/null
++++ b/kernel/include/platform_virt.h
+@@ -0,0 +1,32 @@
++#ifndef MYVIBEOS_PLATFORM_VIRT_H
++#define MYVIBEOS_PLATFORM_VIRT_H
++
++#include "types.h"
++
++#define QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE 0x10001000UL
++#define QEMU_VIRT_VIRTIO_MMIO_STEP 0x1000UL
++#define QEMU_VIRT_VIRTIO_MMIO_SLOT_COUNT 8UL
++
++#define QEMU_VIRT_PLIC_BASE 0x0c000000UL
++#define QEMU_VIRT_PLIC_PRIORITY_BASE (QEMU_VIRT_PLIC_BASE + 0x000000UL)
++#define QEMU_VIRT_PLIC_ENABLE_BASE   (QEMU_VIRT_PLIC_BASE + 0x002000UL)
++#define QEMU_VIRT_PLIC_CONTEXT_BASE  (QEMU_VIRT_PLIC_BASE + 0x200000UL)
++#define QEMU_VIRT_PLIC_SMODE_CONTEXT 1UL
++#define QEMU_VIRT_PLIC_ENABLE_STRIDE 0x80UL
++#define QEMU_VIRT_PLIC_CONTEXT_STRIDE 0x1000UL
++#define QEMU_VIRT_PLIC_THRESHOLD_REG \
++  (QEMU_VIRT_PLIC_CONTEXT_BASE + QEMU_VIRT_PLIC_SMODE_CONTEXT * QEMU_VIRT_PLIC_CONTEXT_STRIDE + 0x0UL)
++#define QEMU_VIRT_PLIC_CLAIM_REG \
++  (QEMU_VIRT_PLIC_CONTEXT_BASE + QEMU_VIRT_PLIC_SMODE_CONTEXT * QEMU_VIRT_PLIC_CONTEXT_STRIDE + 0x4UL)
++#define QEMU_VIRT_PLIC_ENABLE_REG \
++  (QEMU_VIRT_PLIC_ENABLE_BASE + QEMU_VIRT_PLIC_SMODE_CONTEXT * QEMU_VIRT_PLIC_ENABLE_STRIDE)
++
++static inline uint64_t qemu_virt_virtio_slot_base(uint32_t slot) {
++  return QEMU_VIRT_VIRTIO_MMIO_FIRST_BASE + (uint64_t)slot * QEMU_VIRT_VIRTIO_MMIO_STEP;
++}
++
++static inline uint32_t qemu_virt_virtio_irq_line(uint32_t slot) {
++  return slot + 1U;
++}
++
++#endif
+diff --git a/kernel/proc/proc.c b/kernel/proc/proc.c
+index 183e95c..bca2237 100644
+--- a/kernel/proc/proc.c
++++ b/kernel/proc/proc.c
+@@ -46,6 +46,8 @@
+ #define PROC_SYSCALL_NETSTAT 24UL
+ #define PROC_SYSCALL_IPCONFIG 25UL
+ #define PROC_SYSCALL_PING 26UL
++#define PROC_SYSCALL_DEVDIAG 27UL
++#define PROC_SYSCALL_NETFUTURE 28UL
+ 
+ #define ELF_PF_X 1UL
+ #define ELF_PF_R 4UL
+@@ -749,7 +751,7 @@ void proc_init(void) {
+ void proc_print_model(void) {
+   log_printf("process model:\n");
+   log_printf("  boot path: blk -> devmgr -> virtio-net register -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
+-  log_printf("  shell model: builtins ls/cat/run/fsck/devplan/netdev/netinfo/netstat/ipconfig/ping/halt; kernel shell remains fallback-only\n");
++  log_printf("  shell model: builtins ls/cat/run/fsck/devplan/netdev/netinfo/netstat/ipconfig/ping/devdiag/netfuture/halt; kernel shell remains fallback-only\n");
+   log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
+              g_current->pid, g_current->name, proc_state_name(g_current->state));
+ }
+@@ -1260,6 +1262,22 @@ int proc_handle_user_trap(struct trap_frame *frame) {
+     return 1;
+   }
+ 
++  if (syscall_nr == PROC_SYSCALL_DEVDIAG) {
++    frame->sepc += 4;
++    devmgr_print_diag();
++    net_print_diag();
++    frame->gpr[10] = 0;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_NETFUTURE) {
++    frame->sepc += 4;
++    devmgr_print_future();
++    net_print_future();
++    frame->gpr[10] = 0;
++    return 1;
++  }
++
+ 
+   if (syscall_nr == PROC_SYSCALL_SHUTDOWN) {
+     frame->sepc += 4;
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index ba18322..d0c1408 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -54,6 +54,8 @@ static void cmd_devplan(struct shell_context *ctx);
+ static void cmd_netdev(struct shell_context *ctx);
+ static void cmd_netinfo(struct shell_context *ctx);
+ static void cmd_netstat(struct shell_context *ctx);
++static void cmd_devdiag(struct shell_context *ctx);
++static void cmd_netfuture(struct shell_context *ctx);
+ 
+ static const struct shell_command g_commands[] = {
+     {"help", "show available kernel shell commands", cmd_help},
+@@ -80,6 +82,8 @@ static const struct shell_command g_commands[] = {
+     {"netdev", "show the registered virtio-net device object summary", cmd_netdev},
+     {"netinfo", "show MAC address, queue configuration, and virtio-net init summary", cmd_netinfo},
+     {"netstat", "show packet counters, error counters, and recent network interrupt summary", cmd_netstat},
++    {"devdiag", "show unified device and network diagnostic summary", cmd_devdiag},
++    {"netfuture", "show future device/network abstraction and expansion plan", cmd_netfuture},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -223,6 +227,18 @@ static void cmd_netstat(struct shell_context *ctx) {
+   net_print_status();
+ }
+ 
++static void cmd_devdiag(struct shell_context *ctx) {
++  (void)ctx;
++  devmgr_print_diag();
++  net_print_diag();
++}
++
++static void cmd_netfuture(struct shell_context *ctx) {
++  (void)ctx;
++  devmgr_print_future();
++  net_print_future();
++}
++
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+   if (line[0] == '\0') {
+diff --git a/user/apps/ush.c b/user/apps/ush.c
+index 64edd79..b671569 100644
+--- a/user/apps/ush.c
++++ b/user/apps/ush.c
+@@ -136,8 +136,8 @@ static void ush_prompt(void) {
+ }
+ 
+ static void ush_help(void) {
+-  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat ipconfig ping halt exit\n");
+-  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and ipconfig/ping drive the minimal ARP+IPv4+ICMP path\n");
++  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck devplan netdev netinfo netstat ipconfig ping devdiag netfuture halt exit\n");
++  printf("notes: current stage keeps / as the only working directory, /bin stores runnable ELF files, and devdiag/netfuture summarize diagnostics and future boundaries\n");
+ }
+ 
+ int main(void) {
+@@ -262,6 +262,14 @@ int main(void) {
+         (void)user_ping(dest, count);
+         continue;
+       }
++      if (ush_streq(cmd, "devdiag")) {
++        (void)user_devdiag();
++        continue;
++      }
++      if (ush_streq(cmd, "netfuture")) {
++        (void)user_netfuture();
++        continue;
++      }
+       if (ush_streq(cmd, "halt")) {
+         user_shutdown();
+       }
+diff --git a/user/lib/syscall.c b/user/lib/syscall.c
+index 16bda3a..7f01b7b 100644
+--- a/user/lib/syscall.c
++++ b/user/lib/syscall.c
+@@ -124,3 +124,11 @@ int user_ipconfig(const char *ifname, const char *ipv4, const char *netmask) {
+ int user_ping(const char *dest_ipv4, unsigned long count) {
+   return (int)user_syscall3(USER_SYS_PING, (unsigned long)dest_ipv4, count, 0);
+ }
++
++int user_devdiag(void) {
++  return (int)user_syscall3(USER_SYS_DEVDIAG, 0, 0, 0);
++}
++
++int user_netfuture(void) {
++  return (int)user_syscall3(USER_SYS_NETFUTURE, 0, 0, 0);
++}
+diff --git a/user/lib/syscall.h b/user/lib/syscall.h
+index d10d064..030ea55 100644
+--- a/user/lib/syscall.h
++++ b/user/lib/syscall.h
+@@ -29,6 +29,8 @@
+ #define USER_SYS_NETSTAT 24UL
+ #define USER_SYS_IPCONFIG 25UL
+ #define USER_SYS_PING 26UL
++#define USER_SYS_DEVDIAG 27UL
++#define USER_SYS_NETFUTURE 28UL
+ 
+ #define USER_SLEEP_TICKS_PER_SECOND 10UL
+ 
+@@ -60,6 +62,8 @@ int user_netinfo(void);
+ int user_netstat(void);
+ int user_ipconfig(const char *ifname, const char *ipv4, const char *netmask);
+ int user_ping(const char *dest_ipv4, unsigned long count);
++int user_devdiag(void);
++int user_netfuture(void);
+ int printf(const char *fmt, ...);
+ 
+ #endif
+-- 
+2.34.1
+

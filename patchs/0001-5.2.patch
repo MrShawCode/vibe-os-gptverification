@@ -1,0 +1,637 @@
+From becb8224a16a8804f11d46daa74527322ab84c3e Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Wed, 8 Apr 2026 15:20:33 +0800
+Subject: [PATCH] 5.2
+
+---
+ Makefile              | 222 +++++++++++++++++++++---------------------
+ kernel/hal/trap.c     |   5 +-
+ kernel/include/proc.h |   6 ++
+ kernel/main.c         |   2 +-
+ kernel/proc/proc.c    | 101 +++++++++++++++----
+ kernel/shell/shell.c  |  11 ++-
+ kernel/uapp/uapp.c    |  14 +--
+ user/apps/bigloop.c   |  28 ++++++
+ 8 files changed, 248 insertions(+), 141 deletions(-)
+ create mode 100644 user/apps/bigloop.c
+
+diff --git a/Makefile b/Makefile
+index e3065de..3b6a2b2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,112 +1,112 @@
+-PROJECT := MyVibeOS
+-BUILD_DIR := build
+-ELF := $(BUILD_DIR)/$(PROJECT).elf
+-MAP := $(BUILD_DIR)/$(PROJECT).map
+-USER_BUILD_DIR := $(BUILD_DIR)/user
+-USER_APP := yielddemo
+-USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
+-USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
+-
+-CROSS ?= riscv64-linux-gnu-
+-CC := $(CROSS)gcc
+-LD := $(CC)
+-OBJDUMP := $(CROSS)objdump
+-OBJCOPY := $(CROSS)objcopy
+-
+-QEMU ?= qemu-system-riscv64
+-
+-CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
+-	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
+-	-nostdlib -nostartfiles -Ikernel/include
+-LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
+-USER_CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
+-	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
+-	-nostdlib -nostartfiles -Iuser/lib
+-USER_LDFLAGS := -nostdlib -nostartfiles -static -Wl,--build-id=none -T user/linker.ld
+-
+-C_SRCS := \
+-	kernel/main.c \
+-	kernel/hal/clock.c \
+-	kernel/hal/console.c \
+-	kernel/hal/debug.c \
+-	kernel/hal/error.c \
+-	kernel/hal/irq.c \
+-	kernel/hal/log.c \
+-	kernel/hal/panic.c \
+-	kernel/hal/sbi.c \
+-	kernel/hal/trap.c \
+-	kernel/dev/platform_irq.c \
+-	kernel/mm/heap.c \
+-	kernel/mm/page_alloc.c \
+-	kernel/mm/paging.c \
+-	kernel/proc/proc.c \
+-	kernel/shell/shell.c \
+-	kernel/uapp/uapp.c \
+-	kernel/utils/string.c
+-
+-ASM_SRCS := \
+-	kernel/boot/start.S \
+-	kernel/boot/trap_entry.S \
+-	kernel/proc/user_enter.S
+-
+-USER_C_SRCS := \
+-	user/apps/$(USER_APP).c \
+-	user/lib/syscall.c \
+-	user/lib/printf.c
+-
+-USER_ASM_SRCS := \
+-	user/lib/start.S
+-
+-OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
+-	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
+-	$(USER_EMBED_OBJ)
+-USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
+-	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
+-
+-QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
+-
+-.PHONY: all run clean cscope
+-
+-all: $(ELF)
+-
+-$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
+-	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
+-
+-$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
+-	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
+-
+-$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
+-	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
+-		--rename-section .data=.data.uapp,alloc,load,data,contents \
+-		$< $@
+-
+-$(BUILD_DIR)/%.o: %.c
+-	@mkdir -p $(dir $@)
+-	$(CC) $(CFLAGS) -c $< -o $@
+-
+-$(BUILD_DIR)/%.o: %.S
+-	@mkdir -p $(dir $@)
+-	$(CC) $(CFLAGS) -c $< -o $@
+-
+-$(USER_BUILD_DIR)/%.o: %.c
+-	@mkdir -p $(dir $@)
+-	$(CC) $(USER_CFLAGS) -c $< -o $@
+-
+-$(USER_BUILD_DIR)/%.o: %.S
+-	@mkdir -p $(dir $@)
+-	$(CC) $(USER_CFLAGS) -c $< -o $@
+-
+-$(BUILD_DIR):
+-	@mkdir -p $(BUILD_DIR)
+-
+-$(USER_BUILD_DIR):
+-	@mkdir -p $(USER_BUILD_DIR)
+-
+-run: $(ELF)
+-	$(QEMU) $(QEMUFLAGS)
+-
+-cscope:
+-	@./host-tools/gen_tags.sh
+-
+-clean:
++PROJECT := MyVibeOS
++BUILD_DIR := build
++ELF := $(BUILD_DIR)/$(PROJECT).elf
++MAP := $(BUILD_DIR)/$(PROJECT).map
++USER_BUILD_DIR := $(BUILD_DIR)/user
++USER_APP := bigloop
++USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
++USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
++
++CROSS ?= riscv64-linux-gnu-
++CC := $(CROSS)gcc
++LD := $(CC)
++OBJDUMP := $(CROSS)objdump
++OBJCOPY := $(CROSS)objcopy
++
++QEMU ?= qemu-system-riscv64
++
++CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
++	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
++	-nostdlib -nostartfiles -Ikernel/include
++LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
++USER_CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
++	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
++	-nostdlib -nostartfiles -Iuser/lib
++USER_LDFLAGS := -nostdlib -nostartfiles -static -Wl,--build-id=none -T user/linker.ld
++
++C_SRCS := \
++	kernel/main.c \
++	kernel/hal/clock.c \
++	kernel/hal/console.c \
++	kernel/hal/debug.c \
++	kernel/hal/error.c \
++	kernel/hal/irq.c \
++	kernel/hal/log.c \
++	kernel/hal/panic.c \
++	kernel/hal/sbi.c \
++	kernel/hal/trap.c \
++	kernel/dev/platform_irq.c \
++	kernel/mm/heap.c \
++	kernel/mm/page_alloc.c \
++	kernel/mm/paging.c \
++	kernel/proc/proc.c \
++	kernel/shell/shell.c \
++	kernel/uapp/uapp.c \
++	kernel/utils/string.c
++
++ASM_SRCS := \
++	kernel/boot/start.S \
++	kernel/boot/trap_entry.S \
++	kernel/proc/user_enter.S
++
++USER_C_SRCS := \
++	user/apps/$(USER_APP).c \
++	user/lib/syscall.c \
++	user/lib/printf.c
++
++USER_ASM_SRCS := \
++	user/lib/start.S
++
++OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
++	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
++	$(USER_EMBED_OBJ)
++USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
++	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
++
++QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
++
++.PHONY: all run clean cscope
++
++all: $(ELF)
++
++$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
++	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
++
++$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
++	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
++
++$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
++	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
++		--rename-section .data=.data.uapp,alloc,load,data,contents \
++		$< $@
++
++$(BUILD_DIR)/%.o: %.c
++	@mkdir -p $(dir $@)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(BUILD_DIR)/%.o: %.S
++	@mkdir -p $(dir $@)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(USER_BUILD_DIR)/%.o: %.c
++	@mkdir -p $(dir $@)
++	$(CC) $(USER_CFLAGS) -c $< -o $@
++
++$(USER_BUILD_DIR)/%.o: %.S
++	@mkdir -p $(dir $@)
++	$(CC) $(USER_CFLAGS) -c $< -o $@
++
++$(BUILD_DIR):
++	@mkdir -p $(BUILD_DIR)
++
++$(USER_BUILD_DIR):
++	@mkdir -p $(USER_BUILD_DIR)
++
++run: $(ELF)
++	$(QEMU) $(QEMUFLAGS)
++
++cscope:
++	@./host-tools/gen_tags.sh
++
++clean:
+ 	rm -rf $(BUILD_DIR) cscope.out cscope.in.out cscope.po.out cscope.files tags
+diff --git a/kernel/hal/trap.c b/kernel/hal/trap.c
+index 0a1bff1..7289d52 100644
+--- a/kernel/hal/trap.c
++++ b/kernel/hal/trap.c
+@@ -81,6 +81,7 @@ void trap_dispatch(struct trap_frame *frame) {
+   if (is_interrupt) {
+     if (code == SCAUSE_SUPERVISOR_TIMER) {
+       clock_handle_interrupt();
++      (void)proc_handle_timer_interrupt(frame);
+       return;
+     }
+     if (code == SCAUSE_SUPERVISOR_EXTERNAL) {
+@@ -122,7 +123,7 @@ void trap_print_info(void) {
+   log_printf("supported synchronous exceptions:\n");
+   log_printf("  illegal instruction, breakpoint, env call, page faults\n");
+   log_printf("supported interrupt classes:\n");
+-  log_printf("  supervisor timer interrupt -> clock layer\n");
++  log_printf("  supervisor timer interrupt -> clock layer -> scheduler preemption hook\n");
+   log_printf("  supervisor external interrupt -> generic IRQ layer -> platform external controller\n");
+   log_printf("current stage boundary:\n");
+   log_printf("  OpenSBI handles M-mode and timer firmware call interface only\n");
+@@ -152,4 +153,4 @@ int trap_run_exception_test(void) {
+ 
+ const struct trap_frame *trap_last_frame(void) {
+   return g_have_last_trap ? &g_last_trap : 0;
+-}
+\ No newline at end of file
++}
+diff --git a/kernel/include/proc.h b/kernel/include/proc.h
+index 51be175..be1580d 100644
+--- a/kernel/include/proc.h
++++ b/kernel/include/proc.h
+@@ -1,6 +1,7 @@
+ #ifndef MYVIBEOS_PROC_H
+ #define MYVIBEOS_PROC_H
+ 
++#include "clock.h"
+ #include "paging.h"
+ #include "trap.h"
+ #include "types.h"
+@@ -11,6 +12,9 @@
+ #define PROC_PID_MAX 4095UL
+ #define PROC_MODEL_USER_STACK_TOP  PAGING_USER_STACK_TOP
+ #define PROC_MODEL_USER_STACK_SIZE (16UL * 1024UL)
++#define PROC_SCHED_TIMESLICE_TICKS 1UL
++#define PROC_SCHED_TIMESLICE_TIME_UNITS CLOCK_TICK_INTERVAL
++#define PROC_SCHED_DEBUG_PRINT_LIMIT 10UL
+ 
+ enum proc_flag_bits {
+   PROC_FLAG_IDLE = 1UL << 0,
+@@ -65,8 +69,10 @@ struct proc_model_info {
+ void proc_init(void);
+ void proc_print_model(void);
+ void proc_print_ps(void);
++void proc_print_sched_info(void);
+ int proc_run_loadtest(void);
+ int proc_handle_user_trap(struct trap_frame *frame);
++int proc_handle_timer_interrupt(struct trap_frame *frame);
+ const struct process *proc_current(void);
+ const struct proc_model_info *proc_model_info(void);
+ 
+diff --git a/kernel/main.c b/kernel/main.c
+index 1bf7570..a093962 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -15,7 +15,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage5.1 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage5.2 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+diff --git a/kernel/proc/proc.c b/kernel/proc/proc.c
+index 0dc515c..2dc1dfb 100644
+--- a/kernel/proc/proc.c
++++ b/kernel/proc/proc.c
+@@ -29,7 +29,9 @@ struct loadtest_result {
+   uint64_t load_end;
+   uint64_t bytes_written;
+   uint64_t yield_count;
++  uint64_t timeslice_count;
+   uint64_t scheduler_passes;
++  uint64_t debug_prints;
+   int exit_code;
+   int did_switch;
+   int completed;
+@@ -38,6 +40,7 @@ struct loadtest_result {
+ enum proc_run_event {
+   PROC_RUN_NONE = 0,
+   PROC_RUN_YIELDED,
++  PROC_RUN_TIMESLICE,
+   PROC_RUN_EXITED
+ };
+ 
+@@ -170,6 +173,22 @@ static void proc_print_one(const struct process *proc) {
+              proc->page_table_root);
+ }
+ 
++static void proc_log_sched_event(const char *reason) {
++  if (g_loadtest_result.debug_prints >= PROC_SCHED_DEBUG_PRINT_LIMIT) {
++    return;
++  }
++
++  ++g_loadtest_result.debug_prints;
++  log_printf("scheduler: %s slice=%lu schedules=%lu current=%s(%lu) debug=%lu/%lu\n",
++             reason,
++             g_loadtest_result.timeslice_count,
++             g_loadtest_result.scheduler_passes,
++             g_current->name,
++             g_current->pid,
++             g_loadtest_result.debug_prints,
++             (uint64_t)PROC_SCHED_DEBUG_PRINT_LIMIT);
++}
++
+ static int proc_prepare_user_process(void) {
+   const struct uapp_blob *blob = uapp_default_blob();
+   const struct elf64_ehdr *ehdr = blob->ehdr;
+@@ -331,26 +350,26 @@ void proc_init(void) {
+   g_user_trap_active = 0;
+   g_run_event = PROC_RUN_NONE;
+ 
+-  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=%s\n",
++  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=yes rr_slice=%lu time-units (~100ms)\n",
+              g_boot_proc.pid,
+              g_boot_proc.name,
+              g_idle_proc.pid,
+-             "yes");
++             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
+ }
+ 
+ void proc_print_model(void) {
+   log_printf("process model:\n");
+-  log_printf("  pcb fields: pid state name seed{pc,ksp,usp} image{load,size,ustack} satp_root kstack flags\n");
+-  log_printf("  states: unused -> embryo -> ready -> running -> blocked -> zombie\n");
+-  log_printf("  pid allocation: idle is reserved pid=%lu, normal allocation is monotonic from %lu\n",
+-             (uint64_t)PROC_PID_IDLE, (uint64_t)PROC_PID_MIN);
++  log_printf("  scheduler: round-robin on timer slices, slice_ticks=%lu slice_time_units=%lu (~100ms)\n",
++             (uint64_t)PROC_SCHED_TIMESLICE_TICKS,
++             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
++  log_printf("  idle role: not part of the normal runnable ring; it is selected only when no ordinary task can run\n");
++  log_printf("  trap context safe work: account tick, snapshot frame, mark current user task ready, request reschedule\n");
++  log_printf("  deferred to safe point: verbose logging, runnable selection summary, shell-visible reporting, future queue policies\n");
+   log_printf("  execution entities today: idle kernel task, bootstrap shell task, and one transient embedded user task\n");
+-  log_printf("  scheduler boundary: cooperative only; user code must call yield, there is no time-slice preemption yet\n");
+   log_printf("  loadtest default target: %s via the existing chapter-4 embedded ELF loader path\n",
+              uapp_default_name());
+   log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
+              g_current->pid, g_current->name, proc_state_name(g_current->state));
+-  log_printf("  state transition sketch: shell running -> user ready/running -> yield returns to scheduler -> idle runs briefly -> user resumes -> exit -> zombie\n");
+ }
+ 
+ void proc_print_ps(void) {
+@@ -367,6 +386,25 @@ void proc_print_ps(void) {
+              g_proc_model.current_pid, g_proc_model.next_pid, uapp_default_name());
+ }
+ 
++void proc_print_sched_info(void) {
++  log_printf("scheduler info:\n");
++  log_printf("  policy=round-robin source=supervisor-timer via SBI\n");
++  log_printf("  timeslice_ticks=%lu timeslice_time_units=%lu (~100ms)\n",
++             (uint64_t)PROC_SCHED_TIMESLICE_TICKS,
++             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
++  log_printf("  elapsed_slices=%lu schedule_decisions=%lu timer_preemptions=%lu voluntary_yields=%lu\n",
++             g_loadtest_result.timeslice_count,
++             g_loadtest_result.scheduler_passes,
++             g_loadtest_result.timeslice_count,
++             g_loadtest_result.yield_count);
++  log_printf("  debug_prints=%lu/%lu default_target=%s idle_pid=%lu current_pid=%lu\n",
++             g_loadtest_result.debug_prints,
++             (uint64_t)PROC_SCHED_DEBUG_PRINT_LIMIT,
++             uapp_default_name(),
++             g_idle_proc.pid,
++             g_proc_model.current_pid);
++}
++
+ int proc_run_loadtest(void) {
+   int rc = proc_prepare_user_process();
+ 
+@@ -385,6 +423,7 @@ int proc_run_loadtest(void) {
+              g_loadtest_result.user_stack_top,
+              g_loadtest_result.load_base,
+              g_loadtest_result.load_end);
++  log_printf("loadtest: timer-driven round-robin is armed; this demo does not call yield voluntarily\n");
+   log_printf("loadtest: initial scheduler snapshot before first user switch\n");
+   proc_print_ps();
+ 
+@@ -396,22 +435,28 @@ int proc_run_loadtest(void) {
+     if (g_run_event == PROC_RUN_YIELDED) {
+       ++g_loadtest_result.scheduler_passes;
+       proc_set_current(&g_idle_proc, PROC_RUNNING);
+-      log_printf("scheduler: cooperative yield #%lu accepted from pid=%lu name=%s\n",
+-                 g_loadtest_result.yield_count,
+-                 g_user_proc.pid,
+-                 g_user_proc.name);
+-      log_printf("scheduler: idle pid=%lu runs this handoff while user task stays runnable\n",
+-                 g_idle_proc.pid);
+-      proc_print_ps();
++      proc_log_sched_event("cooperative yield accepted; idle handoff observed");
+       g_idle_proc.state = PROC_READY;
+       continue;
+     }
+ 
++    if (g_run_event == PROC_RUN_TIMESLICE) {
++      ++g_loadtest_result.scheduler_passes;
++      if (g_user_proc.state == PROC_READY) {
++        proc_log_sched_event("100ms timeslice expired; round-robin reselected current runnable user task");
++      } else {
++        proc_set_current(&g_idle_proc, PROC_RUNNING);
++        proc_log_sched_event("100ms timeslice expired; no normal runnable task so idle selected");
++        g_idle_proc.state = PROC_READY;
++      }
++      continue;
++    }
++
+     if (g_run_event == PROC_RUN_EXITED) {
+       break;
+     }
+ 
+-    log_printf("loadtest: unexpected kernel return without yield/exit event\n");
++    log_printf("loadtest: unexpected kernel return without yield/exit/timeslice event\n");
+     break;
+   }
+ 
+@@ -422,18 +467,38 @@ int proc_run_loadtest(void) {
+     g_user_proc.state = PROC_BLOCKED;
+   }
+ 
+-  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu yields=%lu scheduler_passes=%lu switched=%s\n",
++  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu yields=%lu timeslices=%lu schedules=%lu switched=%s\n",
+              (uint64_t)g_loadtest_result.exit_code,
+              g_loadtest_result.bytes_written,
+              g_loadtest_result.yield_count,
++             g_loadtest_result.timeslice_count,
+              g_loadtest_result.scheduler_passes,
+              g_loadtest_result.did_switch ? "yes" : "no");
+   log_printf("loadtest: final scheduler snapshot after user completion\n");
+   proc_print_ps();
+-  log_printf("loadtest: this stage keeps one cooperative embedded user task; later scheduler stages will generalize queues and policies\n");
+   return MYV_EOK;
+ }
+ 
++int proc_handle_timer_interrupt(struct trap_frame *frame) {
++  if (!g_user_trap_active) {
++    return 0;
++  }
++  if (g_current != &g_user_proc) {
++    return 0;
++  }
++  if ((frame->sstatus & SSTATUS_SPP) != 0) {
++    return 0;
++  }
++
++  g_user_frame = *frame;
++  g_user_proc.state = PROC_READY;
++  g_loadtest_result.timeslice_count += 1;
++  g_loadtest_result.did_switch = 1;
++  g_run_event = PROC_RUN_TIMESLICE;
++  *frame = g_kernel_resume_frame;
++  return 1;
++}
++
+ int proc_handle_user_trap(struct trap_frame *frame) {
+   uint64_t syscall_nr;
+ 
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index e8e5fa9..2189a44 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -38,6 +38,7 @@ static void cmd_paging(struct shell_context *ctx);
+ static void cmd_heaptest(struct shell_context *ctx);
+ static void cmd_psmodel(struct shell_context *ctx);
+ static void cmd_ps(struct shell_context *ctx);
++static void cmd_schedinfo(struct shell_context *ctx);
+ static void cmd_uappinfo(struct shell_context *ctx);
+ static void cmd_loadtest(struct shell_context *ctx);
+ 
+@@ -53,10 +54,11 @@ static const struct shell_command g_commands[] = {
+     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
+     {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
+     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
+-    {"psmodel", "show the cooperative process/scheduler model summary", cmd_psmodel},
++    {"psmodel", "show the timer-driven process/scheduler model summary", cmd_psmodel},
+     {"ps", "show idle, kernel, and transient user execution entities", cmd_ps},
++    {"schedinfo", "show round-robin timeslice and scheduling counters", cmd_schedinfo},
+     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
+-    {"loadtest", "load the embedded yielddemo ELF, cooperatively schedule it, and return", cmd_loadtest},
++    {"loadtest", "load the embedded bigloop ELF, schedule it by timer slice, and return", cmd_loadtest},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -145,6 +147,11 @@ static void cmd_ps(struct shell_context *ctx) {
+   proc_print_ps();
+ }
+ 
++static void cmd_schedinfo(struct shell_context *ctx) {
++  (void)ctx;
++  proc_print_sched_info();
++}
++
+ static void cmd_uappinfo(struct shell_context *ctx) {
+   (void)ctx;
+   uapp_print_info();
+diff --git a/kernel/uapp/uapp.c b/kernel/uapp/uapp.c
+index 7a0c800..bb48c06 100644
+--- a/kernel/uapp/uapp.c
++++ b/kernel/uapp/uapp.c
+@@ -2,8 +2,8 @@
+ #include "paging.h"
+ #include "uapp.h"
+ 
+-extern const uint8_t _binary_build_user_yielddemo_elf_start[];
+-extern const uint8_t _binary_build_user_yielddemo_elf_end[];
++extern const uint8_t _binary_build_user_bigloop_elf_start[];
++extern const uint8_t _binary_build_user_bigloop_elf_end[];
+ 
+ static struct uapp_blob g_default_blob;
+ 
+@@ -18,15 +18,15 @@ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
+ }
+ 
+ const struct uapp_blob *uapp_default_blob(void) {
+-  g_default_blob.start = _binary_build_user_yielddemo_elf_start;
+-  g_default_blob.end = _binary_build_user_yielddemo_elf_end;
++  g_default_blob.start = _binary_build_user_bigloop_elf_start;
++  g_default_blob.end = _binary_build_user_bigloop_elf_end;
+   g_default_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_default_blob.start;
+   g_default_blob.size = (uint64_t)(uintptr_t)(g_default_blob.end - g_default_blob.start);
+   return &g_default_blob;
+ }
+ 
+ const char *uapp_default_name(void) {
+-  return "yielddemo";
++  return "bigloop";
+ }
+ 
+ void uapp_print_info(void) {
+@@ -35,7 +35,7 @@ void uapp_print_info(void) {
+ 
+   log_printf("embedded user app:\n");
+   log_printf("  default name=%s\n", uapp_default_name());
+-  log_printf("  source=user/apps/yielddemo.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
++  log_printf("  source=user/apps/bigloop.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
+   log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
+   log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
+              (uint64_t)(uintptr_t)blob->start, (uint64_t)(uintptr_t)blob->end, blob->size);
+@@ -51,6 +51,6 @@ void uapp_print_info(void) {
+              (uint64_t)ehdr->e_phnum, (uint64_t)ehdr->e_shnum);
+   log_printf("  expected entry=0x%lx future load_base=0x%lx future user_stack_top=0x%lx\n",
+              ehdr->e_entry, (uint64_t)PAGING_USER_LOAD_BASE, (uint64_t)PAGING_USER_STACK_TOP);
+-  log_printf("  loadtest default: stage 5.1 reuses the chapter-4 embedded ELF loader path and now points it at %s\n",
++  log_printf("  loadtest default: stage 5.2 still reuses the chapter-4 loader path and now points it at %s\n",
+              uapp_default_name());
+ }
+diff --git a/user/apps/bigloop.c b/user/apps/bigloop.c
+new file mode 100644
+index 0000000..e8f4156
+--- /dev/null
++++ b/user/apps/bigloop.c
+@@ -0,0 +1,28 @@
++#include "syscall.h"
++
++static unsigned long read_time(void) {
++  unsigned long value;
++  __asm__ volatile("csrr %0, time" : "=r"(value));
++  return value;
++}
++
++int main(void) {
++  volatile unsigned long acc = 1;
++  unsigned long start = read_time();
++  unsigned long target = start + 50000000UL;
++
++  printf("bigloop: busy multiply-add loop for about 5 seconds, no voluntary yield\n");
++
++  while ((long)(read_time() - target) < 0) {
++    acc = acc * 1664525UL + 1013904223UL;
++    acc ^= acc >> 7;
++    acc += 3;
++    acc = acc * 1103515245UL + 12345UL;
++  }
++
++  if (acc == 0) {
++    printf("bigloop: accumulator reached zero unexpectedly\n");
++  }
++  printf("bigloop: completed busy loop and will exit now\n");
++  return 0;
++}
+-- 
+2.34.1
+

@@ -1,0 +1,997 @@
+From 24ff4c9e5d9e0b0919f09d9920bd4c015c6bc4e4 Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Tue, 7 Apr 2026 23:37:04 +0800
+Subject: [PATCH] 2.2
+
+---
+ Makefile                      |   5 ++
+ host-tools/verify_run.sh      |   4 -
+ host-tools/verify_trap.sh     |   7 --
+ kernel/boot/trap_entry.S      |   3 +-
+ kernel/dev/platform_irq.c     |  79 +++++++++++++++++++
+ kernel/hal/clock.c            |  66 ++++++++++++++++
+ kernel/hal/debug.c            |  25 ++++++
+ kernel/hal/error.c            |  29 +++++++
+ kernel/hal/irq.c              | 142 ++++++++++++++++++++++++++++++++++
+ kernel/hal/log.c              |   8 +-
+ kernel/hal/panic.c            |  17 ++--
+ kernel/hal/sbi.c              |  18 +++--
+ kernel/hal/trap.c             |  31 +++++---
+ kernel/include/clock.h        |  13 ++++
+ kernel/include/csr.h          |  28 +++++++
+ kernel/include/debug.h        |  16 ++++
+ kernel/include/error.h        |  18 +++++
+ kernel/include/irq.h          |  18 +++++
+ kernel/include/log.h          |   5 +-
+ kernel/include/panic.h        |   2 +-
+ kernel/include/platform_irq.h |  15 ++++
+ kernel/include/sbi.h          |   5 +-
+ kernel/main.c                 |  11 ++-
+ kernel/shell/shell.c          |  16 ++++
+ kernel/utils/string.c         |   2 +-
+ linker.ld                     |   4 +-
+ 26 files changed, 541 insertions(+), 46 deletions(-)
+ delete mode 100644 host-tools/verify_run.sh
+ delete mode 100644 host-tools/verify_trap.sh
+ create mode 100644 kernel/dev/platform_irq.c
+ create mode 100644 kernel/hal/clock.c
+ create mode 100644 kernel/hal/debug.c
+ create mode 100644 kernel/hal/error.c
+ create mode 100644 kernel/hal/irq.c
+ create mode 100644 kernel/include/clock.h
+ create mode 100644 kernel/include/debug.h
+ create mode 100644 kernel/include/error.h
+ create mode 100644 kernel/include/irq.h
+ create mode 100644 kernel/include/platform_irq.h
+
+diff --git a/Makefile b/Makefile
+index 723595f..3ca8b89 100644
+--- a/Makefile
++++ b/Makefile
+@@ -17,11 +17,16 @@ LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
+ 
+ C_SRCS := \
+ 	kernel/main.c \
++	kernel/hal/clock.c \
+ 	kernel/hal/console.c \
++	kernel/hal/debug.c \
++	kernel/hal/error.c \
++	kernel/hal/irq.c \
+ 	kernel/hal/log.c \
+ 	kernel/hal/panic.c \
+ 	kernel/hal/sbi.c \
+ 	kernel/hal/trap.c \
++	kernel/dev/platform_irq.c \
+ 	kernel/shell/shell.c \
+ 	kernel/utils/string.c
+ 
+diff --git a/host-tools/verify_run.sh b/host-tools/verify_run.sh
+deleted file mode 100644
+index 72c4501..0000000
+--- a/host-tools/verify_run.sh
++++ /dev/null
+@@ -1,4 +0,0 @@
+-#!/usr/bin/env bash
+-set -eu
+-cd /mnt/d/SynologyDrive/CURRENT/AI-vibe-os/codes/gpt-verif-git
+-(sleep 1; printf 'help\ndmesg\nhalt\n') | timeout 10s make run
+\ No newline at end of file
+diff --git a/host-tools/verify_trap.sh b/host-tools/verify_trap.sh
+deleted file mode 100644
+index 5eb3da4..0000000
+--- a/host-tools/verify_trap.sh
++++ /dev/null
+@@ -1,7 +0,0 @@
+-#!/usr/bin/env bash
+-set -eu
+-cd /mnt/d/SynologyDrive/CURRENT/AI-vibe-os/codes/gpt-verif-git
+-(sleep 1; printf 'trapinfo
+-exptest
+-halt
+-') | timeout 12s make run
+\ No newline at end of file
+diff --git a/kernel/boot/trap_entry.S b/kernel/boot/trap_entry.S
+index 3be55ef..cc667d1 100644
+--- a/kernel/boot/trap_entry.S
++++ b/kernel/boot/trap_entry.S
+@@ -35,7 +35,8 @@
+     .equ TF_STVAL,  280
+     .equ TF_SIZE,   288
+ 
+-    .section .text
++    .section .text.trap, "ax"
++    .balign 4
+     .globl trap_entry
+     .extern trap_dispatch
+ 
+diff --git a/kernel/dev/platform_irq.c b/kernel/dev/platform_irq.c
+new file mode 100644
+index 0000000..08c244a
+--- /dev/null
++++ b/kernel/dev/platform_irq.c
+@@ -0,0 +1,79 @@
++#include "error.h"
++#include "log.h"
++#include "platform_irq.h"
++
++#define PLATFORM_IRQ_MAX 16
++
++static uint8_t g_enabled[PLATFORM_IRQ_MAX];
++static uint64_t g_claim_count;
++static uint64_t g_complete_count;
++static uint32_t g_last_claim = PLATFORM_IRQ_NONE;
++static uint32_t g_last_complete = PLATFORM_IRQ_NONE;
++static int g_initialized;
++
++void platform_irq_init(void) {
++  unsigned i;
++
++  for (i = 0; i < PLATFORM_IRQ_MAX; ++i) {
++    g_enabled[i] = 0;
++  }
++  g_claim_count = 0;
++  g_complete_count = 0;
++  g_last_claim = PLATFORM_IRQ_NONE;
++  g_last_complete = PLATFORM_IRQ_NONE;
++  g_initialized = 1;
++
++  log_printf("platform irq ctrl: initialized for external IRQs only, lines=%lu\n",
++             (uint64_t)PLATFORM_IRQ_MAX);
++}
++
++int platform_irq_enable(unsigned irq) {
++  if (!g_initialized) {
++    return MYV_ESTATE;
++  }
++  if (irq >= PLATFORM_IRQ_MAX) {
++    return MYV_ERANGE;
++  }
++  g_enabled[irq] = 1;
++  return MYV_EOK;
++}
++
++int platform_irq_disable(unsigned irq) {
++  if (!g_initialized) {
++    return MYV_ESTATE;
++  }
++  if (irq >= PLATFORM_IRQ_MAX) {
++    return MYV_ERANGE;
++  }
++  g_enabled[irq] = 0;
++  return MYV_EOK;
++}
++
++uint32_t platform_irq_claim(void) {
++  g_last_claim = PLATFORM_IRQ_NONE;
++  ++g_claim_count;
++  return PLATFORM_IRQ_NONE;
++}
++
++void platform_irq_complete(uint32_t irq) {
++  g_last_complete = irq;
++  ++g_complete_count;
++}
++
++void platform_irq_print_summary(void) {
++  log_printf("platform irq controller summary:\n");
++  log_printf("  role: external-device interrupt control only\n");
++  log_printf("  initialized=%s lines=%lu\n", g_initialized ? "yes" : "no",
++             (uint64_t)PLATFORM_IRQ_MAX);
++  log_printf("  claims=%lu completes=%lu\n", g_claim_count, g_complete_count);
++  if (g_last_claim == PLATFORM_IRQ_NONE) {
++    log_printf("  last_claim=none\n");
++  } else {
++    log_printf("  last_claim=%lu\n", (uint64_t)g_last_claim);
++  }
++  if (g_last_complete == PLATFORM_IRQ_NONE) {
++    log_printf("  last_complete=none\n");
++  } else {
++    log_printf("  last_complete=%lu\n", (uint64_t)g_last_complete);
++  }
++}
+\ No newline at end of file
+diff --git a/kernel/hal/clock.c b/kernel/hal/clock.c
+new file mode 100644
+index 0000000..f2f0db7
+--- /dev/null
++++ b/kernel/hal/clock.c
+@@ -0,0 +1,66 @@
++#include "clock.h"
++#include "csr.h"
++#include "error.h"
++#include "log.h"
++#include "sbi.h"
++
++static uint64_t g_ticks;
++static uint64_t g_last_interrupt_time;
++static uint64_t g_next_deadline;
++static uint64_t g_last_program_result;
++static int g_initialized;
++
++static void clock_program_next(uint64_t base_time) {
++  long rc;
++
++  g_next_deadline = base_time + CLOCK_TICK_INTERVAL;
++  rc = sbi_set_timer(g_next_deadline);
++  g_last_program_result = (uint64_t)rc;
++  if (rc != SBI_SUCCESS) {
++    error_log("sbi_set_timer", MYV_EIO);
++  }
++}
++
++void clock_init(void) {
++  uint64_t now = csr_read_time();
++
++  g_ticks = 0;
++  g_last_interrupt_time = 0;
++  g_initialized = 1;
++
++  csr_set_sie_bits(SIE_STIE);
++  clock_program_next(now);
++
++  log_printf("clock init: source=SBI timer interval=%lu next_deadline=%lu\n",
++             (uint64_t)CLOCK_TICK_INTERVAL, g_next_deadline);
++}
++
++void clock_handle_interrupt(void) {
++  uint64_t now = csr_read_time();
++
++  if (!g_initialized) {
++    error_log("clock_handle_interrupt before init", MYV_ESTATE);
++    return;
++  }
++
++  ++g_ticks;
++  g_last_interrupt_time = now;
++  clock_program_next(now);
++}
++
++void clock_print_status(void) {
++  log_printf("clock status:\n");
++  log_printf("  ticks=%lu interval=%lu\n", g_ticks, (uint64_t)CLOCK_TICK_INTERVAL);
++  if (g_last_interrupt_time == 0) {
++    log_printf("  last_event=none yet\n");
++  } else {
++    log_printf("  last_event_time=%lu next_deadline=%lu\n",
++               g_last_interrupt_time, g_next_deadline);
++  }
++  log_printf("  last_program_result=%lu (0 means SBI success)\n", g_last_program_result);
++  log_printf("  boundary: timer interrupt uses SBI timer, not external IRQ controller\n");
++}
++
++uint64_t clock_tick_count(void) {
++  return g_ticks;
++}
+\ No newline at end of file
+diff --git a/kernel/hal/debug.c b/kernel/hal/debug.c
+new file mode 100644
+index 0000000..60120e7
+--- /dev/null
++++ b/kernel/hal/debug.c
+@@ -0,0 +1,25 @@
++#include "debug.h"
++#include "log.h"
++#include "panic.h"
++#include "trap.h"
++
++void debug_dump_trap_frame(const struct trap_frame *frame) {
++  if (frame == 0) {
++    log_printf("debug dump: trap frame is null\n");
++    return;
++  }
++
++  log_printf("trap frame dump:\n");
++  log_printf("  sstatus=0x%lx sepc=0x%lx scause=0x%lx stval=0x%lx\n",
++             frame->sstatus, frame->sepc, frame->scause, frame->stval);
++  log_printf("  ra=0x%lx sp=0x%lx gp=0x%lx tp=0x%lx\n",
++             frame->gpr[1], frame->gpr[2], frame->gpr[3], frame->gpr[4]);
++  log_printf("  a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
++             frame->gpr[10], frame->gpr[11], frame->gpr[12], frame->gpr[13]);
++  log_printf("  a4=0x%lx a5=0x%lx a6=0x%lx a7=0x%lx\n",
++             frame->gpr[14], frame->gpr[15], frame->gpr[16], frame->gpr[17]);
++}
++
++void debug_assert_fail(const char *expr, const char *file, unsigned long line) {
++  panic("assertion failed: %s at %s:%lu", expr, file, line);
++}
+\ No newline at end of file
+diff --git a/kernel/hal/error.c b/kernel/hal/error.c
+new file mode 100644
+index 0000000..d211f37
+--- /dev/null
++++ b/kernel/hal/error.c
+@@ -0,0 +1,29 @@
++#include "error.h"
++#include "log.h"
++
++const char *error_string(int code) {
++  switch (code) {
++    case MYV_EOK:
++      return "success";
++    case MYV_EINVAL:
++      return "invalid argument";
++    case MYV_ERANGE:
++      return "out of supported range";
++    case MYV_EEXIST:
++      return "resource already exists";
++    case MYV_ENODEV:
++      return "device or controller not available";
++    case MYV_ENOSYS:
++      return "operation not implemented";
++    case MYV_ESTATE:
++      return "invalid state for requested operation";
++    case MYV_EIO:
++      return "I/O or firmware operation failed";
++    default:
++      return "unknown MyVibeOS error";
++  }
++}
++
++void error_log(const char *where, int code) {
++  log_printf("error: %s code=%lu (%s)\n", where, (uint64_t)code, error_string(code));
++}
+\ No newline at end of file
+diff --git a/kernel/hal/irq.c b/kernel/hal/irq.c
+new file mode 100644
+index 0000000..724a987
+--- /dev/null
++++ b/kernel/hal/irq.c
+@@ -0,0 +1,142 @@
++#include "csr.h"
++#include "debug.h"
++#include "error.h"
++#include "irq.h"
++#include "log.h"
++#include "platform_irq.h"
++
++struct irq_desc {
++  const char *name;
++  irq_handler_t handler;
++  void *ctx;
++  uint8_t registered;
++  uint8_t enabled;
++};
++
++static struct irq_desc g_irq_desc[IRQ_MAX_SOURCES];
++static uint64_t g_external_dispatches;
++static uint64_t g_spurious_external;
++
++void irq_init(void) {
++  unsigned i;
++
++  for (i = 0; i < IRQ_MAX_SOURCES; ++i) {
++    g_irq_desc[i].name = 0;
++    g_irq_desc[i].handler = 0;
++    g_irq_desc[i].ctx = 0;
++    g_irq_desc[i].registered = 0;
++    g_irq_desc[i].enabled = 0;
++  }
++
++  platform_irq_init();
++  csr_set_sie_bits(SIE_SEIE);
++  g_external_dispatches = 0;
++  g_spurious_external = 0;
++
++  log_printf("irq init: generic layer ready, external interrupts routed to platform layer\n");
++}
++
++int irq_register(unsigned irq, const char *name, irq_handler_t handler, void *ctx) {
++  if (irq >= IRQ_MAX_SOURCES) {
++    return MYV_ERANGE;
++  }
++  if (handler == 0 || name == 0) {
++    return MYV_EINVAL;
++  }
++  if (g_irq_desc[irq].registered) {
++    return MYV_EEXIST;
++  }
++
++  g_irq_desc[irq].name = name;
++  g_irq_desc[irq].handler = handler;
++  g_irq_desc[irq].ctx = ctx;
++  g_irq_desc[irq].registered = 1;
++  g_irq_desc[irq].enabled = 0;
++  return MYV_EOK;
++}
++
++int irq_enable(unsigned irq) {
++  int rc;
++
++  if (irq >= IRQ_MAX_SOURCES) {
++    return MYV_ERANGE;
++  }
++  if (!g_irq_desc[irq].registered) {
++    return MYV_ENODEV;
++  }
++
++  rc = platform_irq_enable(irq);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++
++  g_irq_desc[irq].enabled = 1;
++  return MYV_EOK;
++}
++
++int irq_disable(unsigned irq) {
++  int rc;
++
++  if (irq >= IRQ_MAX_SOURCES) {
++    return MYV_ERANGE;
++  }
++  if (!g_irq_desc[irq].registered) {
++    return MYV_ENODEV;
++  }
++
++  rc = platform_irq_disable(irq);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++
++  g_irq_desc[irq].enabled = 0;
++  return MYV_EOK;
++}
++
++void irq_enable_cpu(void) {
++  csr_set_sstatus_bits(SSTATUS_SIE);
++  log_printf("irq cpu: sstatus.SIE enabled, sie=0x%lx\n", csr_read_sie());
++}
++
++void irq_handle_external_interrupt(void) {
++  uint32_t irq = platform_irq_claim();
++
++  ++g_external_dispatches;
++  if (irq == PLATFORM_IRQ_NONE) {
++    ++g_spurious_external;
++    return;
++  }
++  if (irq >= IRQ_MAX_SOURCES || !g_irq_desc[irq].registered || !g_irq_desc[irq].enabled) {
++    ++g_spurious_external;
++    platform_irq_complete(irq);
++    return;
++  }
++
++  g_irq_desc[irq].handler(irq, g_irq_desc[irq].ctx);
++  platform_irq_complete(irq);
++}
++
++void irq_print_status(void) {
++  unsigned i;
++  int any = 0;
++
++  log_printf("irq status:\n");
++  log_printf("  cpu sie=0x%lx sstatus=0x%lx\n", csr_read_sie(), csr_read_sstatus());
++  log_printf("  external dispatches=%lu spurious=%lu\n", g_external_dispatches, g_spurious_external);
++  log_printf("  registered IRQ lines:\n");
++
++  for (i = 0; i < IRQ_MAX_SOURCES; ++i) {
++    if (!g_irq_desc[i].registered) {
++      continue;
++    }
++    any = 1;
++    log_printf("    irq%lu name=%s enabled=%s\n", (uint64_t)i, g_irq_desc[i].name,
++               g_irq_desc[i].enabled ? "yes" : "no");
++  }
++
++  if (!any) {
++    log_printf("    none registered yet\n");
++  }
++
++  platform_irq_print_summary();
++}
+\ No newline at end of file
+diff --git a/kernel/hal/log.c b/kernel/hal/log.c
+index 5afea29..1656706 100644
+--- a/kernel/hal/log.c
++++ b/kernel/hal/log.c
+@@ -29,10 +29,14 @@ void log_write(const char *s) {
+   }
+ }
+ 
++void log_vprintf(const char *fmt, va_list args) {
++  vformat_to(log_sink_putc, 0, fmt, args);
++}
++
+ void log_printf(const char *fmt, ...) {
+   va_list args;
+   va_start(args, fmt);
+-  vformat_to(log_sink_putc, 0, fmt, args);
++  log_vprintf(fmt, args);
+   va_end(args);
+ }
+ 
+@@ -42,4 +46,4 @@ const char *log_buffer_data(void) {
+ 
+ size_t log_buffer_size(void) {
+   return g_log_length;
+-}
++}
+\ No newline at end of file
+diff --git a/kernel/hal/panic.c b/kernel/hal/panic.c
+index 0e74b10..8b0d280 100644
+--- a/kernel/hal/panic.c
++++ b/kernel/hal/panic.c
+@@ -1,25 +1,18 @@
+ #include <stdarg.h>
+ 
+-#include "console.h"
+-#include "format.h"
++#include "log.h"
+ #include "panic.h"
+ 
+-static void panic_sink_putc(char ch, void *ctx) {
+-  (void)ctx;
+-  console_putc(ch);
+-}
+-
+ void panic(const char *fmt, ...) {
+   va_list args;
+ 
+-  console_write("\npanic: ");
++  log_write("\npanic: ");
+   va_start(args, fmt);
+-  vformat_to(panic_sink_putc, 0, fmt, args);
++  log_vprintf(fmt, args);
+   va_end(args);
+-  console_write("\n");
++  log_write("\n");
+ 
+   for (;;) {
+     __asm__ volatile("wfi");
+   }
+-}
+-
++}
+\ No newline at end of file
+diff --git a/kernel/hal/sbi.c b/kernel/hal/sbi.c
+index 92c9aa1..a48e98b 100644
+--- a/kernel/hal/sbi.c
++++ b/kernel/hal/sbi.c
+@@ -2,6 +2,8 @@
+ 
+ #define SBI_LEGACY_CONSOLE_PUTCHAR 0x1
+ #define SBI_LEGACY_CONSOLE_GETCHAR 0x2
++#define SBI_EXT_TIME 0x54494D45
++#define SBI_EXT_TIME_SET_TIMER 0x0
+ #define SBI_EXT_SRST 0x53525354
+ #define SBI_EXT_SRST_RESET 0x0
+ #define SBI_SRST_SHUTDOWN 0x0
+@@ -19,9 +21,9 @@ struct sbiret sbi_ecall(long ext, long fid, long arg0, long arg1, long arg2,
+   register long a7 __asm__("a7") = ext;
+ 
+   __asm__ volatile("ecall"
+-               : "+r"(a0), "+r"(a1)
+-               : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
+-               : "memory");
++                   : "+r"(a0), "+r"(a1)
++                   : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
++                   : "memory");
+ 
+   return (struct sbiret){.error = a0, .value = a1};
+ }
+@@ -35,11 +37,17 @@ int sbi_console_getchar(void) {
+   return (int)ret.error;
+ }
+ 
++long sbi_set_timer(uint64_t next_event) {
++  struct sbiret ret = sbi_ecall(SBI_EXT_TIME, SBI_EXT_TIME_SET_TIMER,
++                                (long)next_event, (long)(next_event >> 32),
++                                0, 0, 0, 0);
++  return ret.error;
++}
++
+ void sbi_shutdown(void) {
+   (void)sbi_ecall(SBI_EXT_SRST, SBI_EXT_SRST_RESET, SBI_SRST_SHUTDOWN,
+                   SBI_SRST_REASON_NONE, 0, 0, 0, 0);
+   for (;;) {
+     __asm__ volatile("wfi");
+   }
+-}
+-
++}
+\ No newline at end of file
+diff --git a/kernel/hal/trap.c b/kernel/hal/trap.c
+index 5744c09..1332a8b 100644
+--- a/kernel/hal/trap.c
++++ b/kernel/hal/trap.c
+@@ -1,6 +1,10 @@
+-#include "csr.h"
++#include "clock.h"
++#include "debug.h"
++#include "irq.h"
+ #include "log.h"
++#include "panic.h"
+ #include "trap.h"
++#include "csr.h"
+ 
+ extern void trap_entry(void);
+ 
+@@ -73,9 +77,17 @@ void trap_dispatch(struct trap_frame *frame) {
+   g_have_last_trap = 1;
+ 
+   if (is_interrupt) {
++    if (code == SCAUSE_SUPERVISOR_TIMER) {
++      clock_handle_interrupt();
++      return;
++    }
++    if (code == SCAUSE_SUPERVISOR_EXTERNAL) {
++      irq_handle_external_interrupt();
++      return;
++    }
++
+     log_printf("trap interrupt: %s (code=%lu)\n", trap_interrupt_name(code), code);
+-    log_printf("  sepc=0x%lx stval=0x%lx sstatus=0x%lx scause=0x%lx\n",
+-               frame->sepc, frame->stval, frame->sstatus, frame->scause);
++    debug_dump_trap_frame(frame);
+     return;
+   }
+ 
+@@ -89,10 +101,8 @@ void trap_dispatch(struct trap_frame *frame) {
+     return;
+   }
+ 
+-  log_printf("trap note: unhandled synchronous exception left in reporting-only mode\n");
+-  for (;;) {
+-    __asm__ volatile("wfi");
+-  }
++  debug_dump_trap_frame(frame);
++  panic("unhandled synchronous exception: %s", trap_exception_name(code));
+ }
+ 
+ void trap_print_info(void) {
+@@ -106,9 +116,11 @@ void trap_print_info(void) {
+   log_printf("supported synchronous exceptions:\n");
+   log_printf("  illegal instruction, breakpoint, env call, page faults\n");
+   log_printf("supported interrupt classes:\n");
+-  log_printf("  supervisor timer interrupt, supervisor external interrupt\n");
++  log_printf("  supervisor timer interrupt -> clock layer\n");
++  log_printf("  supervisor external interrupt -> generic IRQ layer -> platform external controller\n");
+   log_printf("current stage boundary:\n");
+-  log_printf("  OpenSBI handles M-mode; S-mode kernel owns trap entry and reporting\n");
++  log_printf("  OpenSBI handles M-mode and timer firmware call interface only\n");
++  log_printf("  MyVibeOS S-mode owns trap entry, timer tick path, and external IRQ control path\n");
+ }
+ 
+ void trap_print_last(void) {
+@@ -122,6 +134,7 @@ void trap_print_last(void) {
+   log_printf("  sepc=0x%lx\n", g_last_trap.sepc);
+   log_printf("  stval=0x%lx\n", g_last_trap.stval);
+   log_printf("  sstatus=0x%lx\n", g_last_trap.sstatus);
++  debug_dump_trap_frame(&g_last_trap);
+ }
+ 
+ int trap_run_exception_test(void) {
+diff --git a/kernel/include/clock.h b/kernel/include/clock.h
+new file mode 100644
+index 0000000..532db82
+--- /dev/null
++++ b/kernel/include/clock.h
+@@ -0,0 +1,13 @@
++#ifndef MYVIBEOS_CLOCK_H
++#define MYVIBEOS_CLOCK_H
++
++#include "types.h"
++
++#define CLOCK_TICK_INTERVAL 1000000UL
++
++void clock_init(void);
++void clock_handle_interrupt(void);
++void clock_print_status(void);
++uint64_t clock_tick_count(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/csr.h b/kernel/include/csr.h
+index 94df885..8672490 100644
+--- a/kernel/include/csr.h
++++ b/kernel/include/csr.h
+@@ -3,6 +3,10 @@
+ 
+ #include "types.h"
+ 
++#define SSTATUS_SIE (1UL << 1)
++#define SIE_STIE    (1UL << 5)
++#define SIE_SEIE    (1UL << 9)
++
+ static inline uint64_t csr_read_sstatus(void) {
+   uint64_t value;
+   __asm__ volatile("csrr %0, sstatus" : "=r"(value));
+@@ -33,6 +37,18 @@ static inline uint64_t csr_read_stvec(void) {
+   return value;
+ }
+ 
++static inline uint64_t csr_read_sie(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, sie" : "=r"(value));
++  return value;
++}
++
++static inline uint64_t csr_read_time(void) {
++  uint64_t value;
++  __asm__ volatile("rdtime %0" : "=r"(value));
++  return value;
++}
++
+ static inline void csr_write_stvec(uint64_t value) {
+   __asm__ volatile("csrw stvec, %0" :: "r"(value));
+ }
+@@ -41,4 +57,16 @@ static inline void csr_write_sscratch(uint64_t value) {
+   __asm__ volatile("csrw sscratch, %0" :: "r"(value));
+ }
+ 
++static inline void csr_set_sstatus_bits(uint64_t mask) {
++  __asm__ volatile("csrs sstatus, %0" :: "r"(mask));
++}
++
++static inline void csr_set_sie_bits(uint64_t mask) {
++  __asm__ volatile("csrs sie, %0" :: "r"(mask));
++}
++
++static inline void csr_clear_sie_bits(uint64_t mask) {
++  __asm__ volatile("csrc sie, %0" :: "r"(mask));
++}
++
+ #endif
+\ No newline at end of file
+diff --git a/kernel/include/debug.h b/kernel/include/debug.h
+new file mode 100644
+index 0000000..48857cd
+--- /dev/null
++++ b/kernel/include/debug.h
+@@ -0,0 +1,16 @@
++#ifndef MYVIBEOS_DEBUG_H
++#define MYVIBEOS_DEBUG_H
++
++struct trap_frame;
++
++void debug_dump_trap_frame(const struct trap_frame *frame);
++void debug_assert_fail(const char *expr, const char *file, unsigned long line);
++
++#define MYV_ASSERT(expr)                                                   \
++  do {                                                                     \
++    if (!(expr)) {                                                         \
++      debug_assert_fail(#expr, __FILE__, (unsigned long)__LINE__);         \
++    }                                                                      \
++  } while (0)
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/error.h b/kernel/include/error.h
+new file mode 100644
+index 0000000..5babbe8
+--- /dev/null
++++ b/kernel/include/error.h
+@@ -0,0 +1,18 @@
++#ifndef MYVIBEOS_ERROR_H
++#define MYVIBEOS_ERROR_H
++
++enum myv_error {
++  MYV_EOK = 0,
++  MYV_EINVAL = 1,
++  MYV_ERANGE = 2,
++  MYV_EEXIST = 3,
++  MYV_ENODEV = 4,
++  MYV_ENOSYS = 5,
++  MYV_ESTATE = 6,
++  MYV_EIO = 7
++};
++
++const char *error_string(int code);
++void error_log(const char *where, int code);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/irq.h b/kernel/include/irq.h
+new file mode 100644
+index 0000000..5c9f995
+--- /dev/null
++++ b/kernel/include/irq.h
+@@ -0,0 +1,18 @@
++#ifndef MYVIBEOS_IRQ_H
++#define MYVIBEOS_IRQ_H
++
++#include "types.h"
++
++#define IRQ_MAX_SOURCES 16
++
++typedef void (*irq_handler_t)(unsigned irq, void *ctx);
++
++void irq_init(void);
++int irq_register(unsigned irq, const char *name, irq_handler_t handler, void *ctx);
++int irq_enable(unsigned irq);
++int irq_disable(unsigned irq);
++void irq_enable_cpu(void);
++void irq_handle_external_interrupt(void);
++void irq_print_status(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/log.h b/kernel/include/log.h
+index 0f92bf6..b4b54f0 100644
+--- a/kernel/include/log.h
++++ b/kernel/include/log.h
+@@ -1,12 +1,15 @@
+ #ifndef MYVIBEOS_LOG_H
+ #define MYVIBEOS_LOG_H
+ 
++#include <stdarg.h>
++
+ #include "types.h"
+ 
+ void log_init(void);
+ void log_printf(const char *fmt, ...);
++void log_vprintf(const char *fmt, va_list args);
+ void log_write(const char *s);
+ const char *log_buffer_data(void);
+ size_t log_buffer_size(void);
+ 
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/panic.h b/kernel/include/panic.h
+index 7a0ffdc..05b7cf3 100644
+--- a/kernel/include/panic.h
++++ b/kernel/include/panic.h
+@@ -3,4 +3,4 @@
+ 
+ void panic(const char *fmt, ...);
+ 
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/platform_irq.h b/kernel/include/platform_irq.h
+new file mode 100644
+index 0000000..fc96b7d
+--- /dev/null
++++ b/kernel/include/platform_irq.h
+@@ -0,0 +1,15 @@
++#ifndef MYVIBEOS_PLATFORM_IRQ_H
++#define MYVIBEOS_PLATFORM_IRQ_H
++
++#include "types.h"
++
++#define PLATFORM_IRQ_NONE ((uint32_t)-1)
++
++void platform_irq_init(void);
++int platform_irq_enable(unsigned irq);
++int platform_irq_disable(unsigned irq);
++uint32_t platform_irq_claim(void);
++void platform_irq_complete(uint32_t irq);
++void platform_irq_print_summary(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/sbi.h b/kernel/include/sbi.h
+index 5bd4520..2bdf645 100644
+--- a/kernel/include/sbi.h
++++ b/kernel/include/sbi.h
+@@ -3,6 +3,8 @@
+ 
+ #include "types.h"
+ 
++#define SBI_SUCCESS 0L
++
+ struct sbiret {
+   long error;
+   long value;
+@@ -12,6 +14,7 @@ struct sbiret sbi_ecall(long ext, long fid, long arg0, long arg1, long arg2,
+                         long arg3, long arg4, long arg5);
+ void sbi_console_putchar(int ch);
+ int sbi_console_getchar(void);
++long sbi_set_timer(uint64_t next_event);
+ void sbi_shutdown(void);
+ 
+-#endif
++#endif
+\ No newline at end of file
+diff --git a/kernel/main.c b/kernel/main.c
+index 8b4ff97..9c2e8d5 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -1,5 +1,8 @@
+ #include "boot.h"
++#include "clock.h"
+ #include "console.h"
++#include "debug.h"
++#include "irq.h"
+ #include "log.h"
+ #include "shell.h"
+ #include "trap.h"
+@@ -8,10 +11,16 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage2.1 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage2.2 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
++
+   trap_init();
++  irq_init();
++  clock_init();
++  irq_enable_cpu();
++
++  MYV_ASSERT(CLOCK_TICK_INTERVAL == 1000000UL);
+   log_printf("\n");
+ 
+   shell_run(hartid, fdt_addr);
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index 369bd60..a429f39 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -1,4 +1,6 @@
++#include "clock.h"
+ #include "console.h"
++#include "irq.h"
+ #include "log.h"
+ #include "sbi.h"
+ #include "shell.h"
+@@ -23,6 +25,8 @@ static void cmd_dmesg(struct shell_context *ctx);
+ static void cmd_halt(struct shell_context *ctx);
+ static void cmd_trapinfo(struct shell_context *ctx);
+ static void cmd_exptest(struct shell_context *ctx);
++static void cmd_irqstat(struct shell_context *ctx);
++static void cmd_ticks(struct shell_context *ctx);
+ 
+ static const struct shell_command g_commands[] = {
+     {"help", "show available kernel shell commands", cmd_help},
+@@ -30,6 +34,8 @@ static const struct shell_command g_commands[] = {
+     {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
+     {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
+     {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
++    {"irqstat", "show registered IRQ lines and controller summary", cmd_irqstat},
++    {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -78,6 +84,16 @@ static void cmd_exptest(struct shell_context *ctx) {
+   }
+ }
+ 
++static void cmd_irqstat(struct shell_context *ctx) {
++  (void)ctx;
++  irq_print_status();
++}
++
++static void cmd_ticks(struct shell_context *ctx) {
++  (void)ctx;
++  clock_print_status();
++}
++
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+ 
+diff --git a/kernel/utils/string.c b/kernel/utils/string.c
+index 62c5b1d..dffd647 100644
+--- a/kernel/utils/string.c
++++ b/kernel/utils/string.c
+@@ -98,4 +98,4 @@ void vformat_to(format_putc_fn putc_fn, void *ctx, const char *fmt, va_list args
+       putc_fn(*fmt++, ctx);
+     }
+   }
+-}
++}
+\ No newline at end of file
+diff --git a/linker.ld b/linker.ld
+index 018001d..ddf94f0 100644
+--- a/linker.ld
++++ b/linker.ld
+@@ -8,6 +8,8 @@ SECTIONS
+   .text : ALIGN(4K) {
+     __text_start = .;
+     KEEP(*(.text.entry))
++    . = ALIGN(4);
++    KEEP(*(.text.trap))
+     *(.text .text.*)
+     __text_end = .;
+   }
+@@ -33,4 +35,4 @@ SECTIONS
+ 
+   . = ALIGN(16);
+   __kernel_end = .;
+-}
++}
+\ No newline at end of file
+-- 
+2.34.1
+

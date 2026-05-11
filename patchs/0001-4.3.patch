@@ -1,0 +1,984 @@
+From 9fa51b22755bc8e3532ceeed9ad4a67211c52ecd Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Wed, 8 Apr 2026 00:54:28 +0800
+Subject: [PATCH] 4.3
+
+---
+ Makefile                 |   3 +-
+ kernel/boot/trap_entry.S | 131 ++++++++++++-----
+ kernel/hal/trap.c        |   6 +
+ kernel/include/csr.h     |  13 +-
+ kernel/include/paging.h  |   1 +
+ kernel/include/proc.h    |   5 +-
+ kernel/include/string.h  |   1 +
+ kernel/include/uapp.h    |  40 ++++++
+ kernel/main.c            |   2 +-
+ kernel/proc/proc.c       | 295 ++++++++++++++++++++++++++++++++++++++-
+ kernel/proc/user_enter.S | 122 ++++++++++++++++
+ kernel/shell/shell.c     |   9 +-
+ kernel/uapp/uapp.c       |  37 ++---
+ kernel/utils/string.c    |  11 ++
+ 14 files changed, 608 insertions(+), 68 deletions(-)
+ create mode 100644 kernel/proc/user_enter.S
+
+diff --git a/Makefile b/Makefile
+index 0b0bfd8..e5bf3e5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -45,7 +45,8 @@ C_SRCS := \
+ 
+ ASM_SRCS := \
+ 	kernel/boot/start.S \
+-	kernel/boot/trap_entry.S
++	kernel/boot/trap_entry.S \
++	kernel/proc/user_enter.S
+ 
+ USER_C_SRCS := \
+ 	user/apps/hello.c \
+diff --git a/kernel/boot/trap_entry.S b/kernel/boot/trap_entry.S
+index cc667d1..45c8a60 100644
+--- a/kernel/boot/trap_entry.S
++++ b/kernel/boot/trap_entry.S
+@@ -34,6 +34,7 @@
+     .equ TF_SCAUSE, 272
+     .equ TF_STVAL,  280
+     .equ TF_SIZE,   288
++    .equ SSTATUS_SPP, 0x100
+ 
+     .section .text.trap, "ax"
+     .balign 4
+@@ -41,12 +42,13 @@
+     .extern trap_dispatch
+ 
+ trap_entry:
+-    csrw sscratch, t0
+-    addi sp, sp, -TF_SIZE
++    csrrw t0, sscratch, t0
++    beqz t0, .Lfrom_kernel
+ 
++    mv t1, sp
++    addi sp, t0, -TF_SIZE
+     sd ra, TF_RA(sp)
+-    addi t0, sp, TF_SIZE
+-    sd t0, TF_SP(sp)
++    sd t1, TF_SP(sp)
+     sd gp, TF_GP(sp)
+     sd tp, TF_TP(sp)
+     csrr t0, sscratch
+@@ -77,7 +79,45 @@ trap_entry:
+     sd t4, TF_T4(sp)
+     sd t5, TF_T5(sp)
+     sd t6, TF_T6(sp)
++    j .Lsave_csrs
+ 
++.Lfrom_kernel:
++    addi sp, sp, -TF_SIZE
++    sd ra, TF_RA(sp)
++    addi t1, sp, TF_SIZE
++    sd t1, TF_SP(sp)
++    sd gp, TF_GP(sp)
++    sd tp, TF_TP(sp)
++    csrr t0, sscratch
++    sd t0, TF_T0(sp)
++    sd t1, TF_T1(sp)
++    sd t2, TF_T2(sp)
++    sd s0, TF_S0(sp)
++    sd s1, TF_S1(sp)
++    sd a0, TF_A0(sp)
++    sd a1, TF_A1(sp)
++    sd a2, TF_A2(sp)
++    sd a3, TF_A3(sp)
++    sd a4, TF_A4(sp)
++    sd a5, TF_A5(sp)
++    sd a6, TF_A6(sp)
++    sd a7, TF_A7(sp)
++    sd s2, TF_S2(sp)
++    sd s3, TF_S3(sp)
++    sd s4, TF_S4(sp)
++    sd s5, TF_S5(sp)
++    sd s6, TF_S6(sp)
++    sd s7, TF_S7(sp)
++    sd s8, TF_S8(sp)
++    sd s9, TF_S9(sp)
++    sd s10, TF_S10(sp)
++    sd s11, TF_S11(sp)
++    sd t3, TF_T3(sp)
++    sd t4, TF_T4(sp)
++    sd t5, TF_T5(sp)
++    sd t6, TF_T6(sp)
++
++.Lsave_csrs:
+     csrr t0, sstatus
+     sd t0, TF_SSTATUS(sp)
+     csrr t0, sepc
+@@ -91,40 +131,59 @@ trap_entry:
+     call trap_dispatch
+ 
+     ld t0, TF_SSTATUS(sp)
++    andi t1, t0, SSTATUS_SPP
++    mv t5, sp
++    bnez t1, .Lresume_supervisor
++    addi t1, t5, TF_SIZE
++    csrw sscratch, t1
++    j .Lrestore_status
++
++.Lresume_supervisor:
++    csrw sscratch, zero
++
++.Lrestore_status:
+     csrw sstatus, t0
+-    ld t0, TF_SEPC(sp)
++    ld t0, TF_SEPC(t5)
+     csrw sepc, t0
+ 
+-    ld ra, TF_RA(sp)
+-    ld gp, TF_GP(sp)
+-    ld tp, TF_TP(sp)
+-    ld t0, TF_T0(sp)
+-    ld t1, TF_T1(sp)
+-    ld t2, TF_T2(sp)
+-    ld s0, TF_S0(sp)
+-    ld s1, TF_S1(sp)
+-    ld a0, TF_A0(sp)
+-    ld a1, TF_A1(sp)
+-    ld a2, TF_A2(sp)
+-    ld a3, TF_A3(sp)
+-    ld a4, TF_A4(sp)
+-    ld a5, TF_A5(sp)
+-    ld a6, TF_A6(sp)
+-    ld a7, TF_A7(sp)
+-    ld s2, TF_S2(sp)
+-    ld s3, TF_S3(sp)
+-    ld s4, TF_S4(sp)
+-    ld s5, TF_S5(sp)
+-    ld s6, TF_S6(sp)
+-    ld s7, TF_S7(sp)
+-    ld s8, TF_S8(sp)
+-    ld s9, TF_S9(sp)
+-    ld s10, TF_S10(sp)
+-    ld s11, TF_S11(sp)
+-    ld t3, TF_T3(sp)
+-    ld t4, TF_T4(sp)
+-    ld t5, TF_T5(sp)
+-    ld t6, TF_T6(sp)
++    ld ra, TF_RA(t5)
++    ld gp, TF_GP(t5)
++    ld tp, TF_TP(t5)
++    ld t0, TF_T0(t5)
++    ld t1, TF_T1(t5)
++    ld t2, TF_T2(t5)
++    ld s0, TF_S0(t5)
++    ld s1, TF_S1(t5)
++    ld a0, TF_A0(t5)
++    ld a1, TF_A1(t5)
++    ld a2, TF_A2(t5)
++    ld a3, TF_A3(t5)
++    ld a4, TF_A4(t5)
++    ld a5, TF_A5(t5)
++    ld a6, TF_A6(t5)
++    ld a7, TF_A7(t5)
++    ld s2, TF_S2(t5)
++    ld s3, TF_S3(t5)
++    ld s4, TF_S4(t5)
++    ld s5, TF_S5(t5)
++    ld s6, TF_S6(t5)
++    ld s7, TF_S7(t5)
++    ld s8, TF_S8(t5)
++    ld s9, TF_S9(t5)
++    ld s10, TF_S10(t5)
++    ld s11, TF_S11(t5)
++    ld t3, TF_T3(t5)
++    ld t4, TF_T4(t5)
++
++    andi t1, t0, SSTATUS_SPP
++    bnez t1, .Lrestore_kernel_sp
++    ld sp, TF_SP(t5)
++    ld t6, TF_T6(t5)
++    ld t5, TF_T5(t5)
++    sret
+ 
+-    addi sp, sp, TF_SIZE
++.Lrestore_kernel_sp:
++    addi sp, t5, TF_SIZE
++    ld t6, TF_T6(t5)
++    ld t5, TF_T5(t5)
+     sret
+\ No newline at end of file
+diff --git a/kernel/hal/trap.c b/kernel/hal/trap.c
+index 1332a8b..0a1bff1 100644
+--- a/kernel/hal/trap.c
++++ b/kernel/hal/trap.c
+@@ -3,6 +3,7 @@
+ #include "irq.h"
+ #include "log.h"
+ #include "panic.h"
++#include "proc.h"
+ #include "trap.h"
+ #include "csr.h"
+ 
+@@ -10,6 +11,7 @@ extern void trap_entry(void);
+ 
+ #define SCAUSE_INTERRUPT_BIT (1UL << 63)
+ #define SCAUSE_CODE_MASK (~SCAUSE_INTERRUPT_BIT)
++#define SCAUSE_USER_ECALL 8UL
+ #define SCAUSE_ILLEGAL_INSTRUCTION 2UL
+ #define SCAUSE_SUPERVISOR_TIMER 5UL
+ #define SCAUSE_SUPERVISOR_EXTERNAL 9UL
+@@ -91,6 +93,10 @@ void trap_dispatch(struct trap_frame *frame) {
+     return;
+   }
+ 
++  if (code == SCAUSE_USER_ECALL && proc_handle_user_trap(frame)) {
++    return;
++  }
++
+   log_printf("trap exception: %s (code=%lu)\n", trap_exception_name(code), code);
+   log_printf("  sepc=0x%lx stval=0x%lx sstatus=0x%lx scause=0x%lx\n",
+              frame->sepc, frame->stval, frame->sstatus, frame->scause);
+diff --git a/kernel/include/csr.h b/kernel/include/csr.h
+index ab1fb21..010af01 100644
+--- a/kernel/include/csr.h
++++ b/kernel/include/csr.h
+@@ -3,9 +3,12 @@
+ 
+ #include "types.h"
+ 
+-#define SSTATUS_SIE (1UL << 1)
+-#define SIE_STIE    (1UL << 5)
+-#define SIE_SEIE    (1UL << 9)
++#define SSTATUS_SIE  (1UL << 1)
++#define SSTATUS_SPIE (1UL << 5)
++#define SSTATUS_SPP  (1UL << 8)
++#define SSTATUS_SUM  (1UL << 18)
++#define SIE_STIE     (1UL << 5)
++#define SIE_SEIE     (1UL << 9)
+ 
+ static inline uint64_t csr_read_sstatus(void) {
+   uint64_t value;
+@@ -71,6 +74,10 @@ static inline void csr_set_sstatus_bits(uint64_t mask) {
+   __asm__ volatile("csrs sstatus, %0" :: "r"(mask));
+ }
+ 
++static inline void csr_clear_sstatus_bits(uint64_t mask) {
++  __asm__ volatile("csrc sstatus, %0" :: "r"(mask));
++}
++
+ static inline void csr_set_sie_bits(uint64_t mask) {
+   __asm__ volatile("csrs sie, %0" :: "r"(mask));
+ }
+diff --git a/kernel/include/paging.h b/kernel/include/paging.h
+index 08ad22f..4b5b0e1 100644
+--- a/kernel/include/paging.h
++++ b/kernel/include/paging.h
+@@ -15,6 +15,7 @@
+ #define PAGING_PAGE_READ  (1UL << 1)
+ #define PAGING_PAGE_WRITE (1UL << 2)
+ #define PAGING_PAGE_EXEC  (1UL << 3)
++#define PAGING_PAGE_USER  (1UL << 4)
+ 
+ struct paging_info {
+   uint64_t satp_value;
+diff --git a/kernel/include/proc.h b/kernel/include/proc.h
+index 30c2cec..a7281b8 100644
+--- a/kernel/include/proc.h
++++ b/kernel/include/proc.h
+@@ -1,8 +1,9 @@
+ #ifndef MYVIBEOS_PROC_H
+ #define MYVIBEOS_PROC_H
+ 
+-#include "types.h"
+ #include "paging.h"
++#include "trap.h"
++#include "types.h"
+ 
+ #define PROC_MAX_NAME 32
+ #define PROC_PID_MIN 1UL
+@@ -55,6 +56,8 @@ struct proc_model_info {
+ 
+ void proc_init(void);
+ void proc_print_model(void);
++int proc_run_loadtest(void);
++int proc_handle_user_trap(struct trap_frame *frame);
+ const struct process *proc_current(void);
+ const struct proc_model_info *proc_model_info(void);
+ 
+diff --git a/kernel/include/string.h b/kernel/include/string.h
+index 7353f71..f204350 100644
+--- a/kernel/include/string.h
++++ b/kernel/include/string.h
+@@ -7,5 +7,6 @@ size_t strlen(const char *s);
+ int strcmp(const char *lhs, const char *rhs);
+ int strncmp(const char *lhs, const char *rhs, size_t len);
+ void *memset(void *dst, int value, size_t len);
++void *memcpy(void *dst, const void *src, size_t len);
+ 
+ #endif
+\ No newline at end of file
+diff --git a/kernel/include/uapp.h b/kernel/include/uapp.h
+index e5221b8..57cf89d 100644
+--- a/kernel/include/uapp.h
++++ b/kernel/include/uapp.h
+@@ -1,6 +1,46 @@
+ #ifndef MYVIBEOS_UAPP_H
+ #define MYVIBEOS_UAPP_H
+ 
++#include "types.h"
++
++#define UAPP_ELF_PT_LOAD 1UL
++
++struct elf64_ehdr {
++  unsigned char e_ident[16];
++  uint16_t e_type;
++  uint16_t e_machine;
++  uint32_t e_version;
++  uint64_t e_entry;
++  uint64_t e_phoff;
++  uint64_t e_shoff;
++  uint32_t e_flags;
++  uint16_t e_ehsize;
++  uint16_t e_phentsize;
++  uint16_t e_phnum;
++  uint16_t e_shentsize;
++  uint16_t e_shnum;
++  uint16_t e_shstrndx;
++};
++
++struct elf64_phdr {
++  uint32_t p_type;
++  uint32_t p_flags;
++  uint64_t p_offset;
++  uint64_t p_vaddr;
++  uint64_t p_paddr;
++  uint64_t p_filesz;
++  uint64_t p_memsz;
++  uint64_t p_align;
++};
++
++struct uapp_blob {
++  const uint8_t *start;
++  const uint8_t *end;
++  const struct elf64_ehdr *ehdr;
++  uint64_t size;
++};
++
++const struct uapp_blob *uapp_hello_blob(void);
+ void uapp_print_info(void);
+ 
+ #endif
+\ No newline at end of file
+diff --git a/kernel/main.c b/kernel/main.c
+index 48b0340..0dcc1e6 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -15,7 +15,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage4.2 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage4.3 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+diff --git a/kernel/proc/proc.c b/kernel/proc/proc.c
+index ede26b7..b183991 100644
+--- a/kernel/proc/proc.c
++++ b/kernel/proc/proc.c
+@@ -1,14 +1,45 @@
++#include "console.h"
++#include "csr.h"
++#include "debug.h"
++#include "error.h"
+ #include "heap.h"
+ #include "log.h"
++#include "mm.h"
+ #include "paging.h"
+ #include "proc.h"
+ #include "string.h"
++#include "uapp.h"
+ 
+ #define PROC_KERNEL_STACK_SIZE (16UL * 1024UL)
++#define PROC_SYSCALL_WRITE 1UL
++#define PROC_SYSCALL_EXIT  2UL
++#define ELF_PF_X 1UL
++#define ELF_PF_R 4UL
++
++extern void proc_enter_user(struct trap_frame *user_frame,
++                            struct trap_frame *kernel_resume_frame,
++                            uint64_t kernel_trap_stack_top);
++
++struct loadtest_result {
++  uint64_t entry;
++  uint64_t user_stack_top;
++  uint64_t user_stack_limit;
++  uint64_t load_base;
++  uint64_t load_end;
++  uint64_t bytes_written;
++  int exit_code;
++  int did_switch;
++  int completed;
++};
+ 
+ static struct process g_boot_proc;
++static struct process g_user_proc;
+ static struct proc_model_info g_proc_model;
+ static struct process *g_current;
++static struct trap_frame g_user_frame;
++static struct trap_frame g_kernel_resume_frame;
++static struct loadtest_result g_loadtest_result;
++static int g_user_trap_active;
+ 
+ static void proc_copy_name(char *dst, const char *src) {
+   size_t i;
+@@ -38,11 +69,183 @@ static const char *proc_state_name(enum proc_state state) {
+   }
+ }
+ 
++static void proc_user_access_begin(void) {
++  csr_set_sstatus_bits(SSTATUS_SUM);
++}
++
++static void proc_user_access_end(void) {
++  csr_clear_sstatus_bits(SSTATUS_SUM);
++}
++
++static int proc_map_user_page(uint64_t va, uint64_t flags) {
++  uint64_t page = page_alloc();
++  int rc;
++
++  if (page == 0) {
++    return MYV_ESTATE;
++  }
++
++  rc = paging_map_kernel_page(va, page, flags | PAGING_PAGE_USER);
++  if (rc == MYV_EEXIST) {
++    (void)page_free(page);
++    return MYV_EOK;
++  }
++  if (rc != MYV_EOK) {
++    (void)page_free(page);
++    return rc;
++  }
++  return MYV_EOK;
++}
++
++static int proc_map_user_range(uint64_t start, uint64_t end, uint64_t flags) {
++  uint64_t va;
++  uint64_t aligned_end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
++
++  for (va = start & ~(PAGE_SIZE - 1); va < aligned_end; va += PAGE_SIZE) {
++    int rc = proc_map_user_page(va, flags);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++  return MYV_EOK;
++}
++
++static uint64_t proc_elf_segment_flags(const struct elf64_phdr *phdr) {
++  uint64_t flags = PAGING_PAGE_WRITE;
++
++  if ((phdr->p_flags & ELF_PF_R) != 0) {
++    flags |= PAGING_PAGE_READ;
++  }
++  if ((phdr->p_flags & ELF_PF_X) != 0) {
++    flags |= PAGING_PAGE_EXEC;
++  }
++  return flags;
++}
++
++static int proc_validate_uapp(const struct uapp_blob *blob) {
++  if (blob->size < sizeof(struct elf64_ehdr)) {
++    return 0;
++  }
++  return blob->ehdr->e_ident[0] == 0x7f &&
++         blob->ehdr->e_ident[1] == 'E' &&
++         blob->ehdr->e_ident[2] == 'L' &&
++         blob->ehdr->e_ident[3] == 'F';
++}
++
++static int proc_prepare_user_process(void) {
++  const struct uapp_blob *blob = uapp_hello_blob();
++  const struct elf64_ehdr *ehdr = blob->ehdr;
++  const struct elf64_phdr *phdrs;
++  uint64_t i;
++  uint64_t load_lo = ~0UL;
++  uint64_t load_hi = 0;
++  uint64_t kernel_stack_base = g_user_proc.kernel_stack_base;
++
++  if (!proc_validate_uapp(blob)) {
++    return MYV_EINVAL;
++  }
++  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(struct elf64_phdr) > blob->size) {
++    return MYV_EINVAL;
++  }
++
++  if (kernel_stack_base == 0) {
++    void *kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
++    if (kernel_stack == 0) {
++      return MYV_ESTATE;
++    }
++    kernel_stack_base = (uint64_t)(uintptr_t)kernel_stack;
++  }
++
++  memset(&g_user_proc, 0, sizeof(g_user_proc));
++  memset(&g_user_frame, 0, sizeof(g_user_frame));
++  memset(&g_kernel_resume_frame, 0, sizeof(g_kernel_resume_frame));
++  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
++
++  g_user_proc.pid = g_proc_model.next_pid++;
++  g_user_proc.state = PROC_READY;
++  proc_copy_name(g_user_proc.name, "hello");
++  g_user_proc.page_table_root = paging_get_info()->root_pt_pa;
++  g_user_proc.kernel_stack_base = kernel_stack_base;
++  g_user_proc.kernel_stack_top = g_user_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
++  g_user_proc.seed.kernel_sp_top = g_user_proc.kernel_stack_top;
++  g_user_proc.image.user_stack_top = PROC_MODEL_USER_STACK_TOP;
++  g_user_proc.image.user_stack_limit = PROC_MODEL_USER_STACK_TOP - PROC_MODEL_USER_STACK_SIZE;
++  g_user_proc.image.load_base = PAGING_USER_LOAD_BASE;
++  g_user_proc.image.has_user_image = 1;
++
++  g_loadtest_result.entry = ehdr->e_entry;
++  g_loadtest_result.user_stack_top = g_user_proc.image.user_stack_top;
++  g_loadtest_result.user_stack_limit = g_user_proc.image.user_stack_limit;
++  g_loadtest_result.load_base = ~0UL;
++
++  phdrs = (const struct elf64_phdr *)(const void *)(blob->start + ehdr->e_phoff);
++  for (i = 0; i < (uint64_t)ehdr->e_phnum; ++i) {
++    const struct elf64_phdr *ph = &phdrs[i];
++    uint64_t seg_start;
++    uint64_t seg_end;
++    int rc;
++
++    if (ph->p_type != UAPP_ELF_PT_LOAD || ph->p_memsz == 0) {
++      continue;
++    }
++    if (ph->p_offset + ph->p_filesz > blob->size) {
++      return MYV_EINVAL;
++    }
++
++    seg_start = ph->p_vaddr;
++    seg_end = ph->p_vaddr + ph->p_memsz;
++    rc = proc_map_user_range(seg_start, seg_end, proc_elf_segment_flags(ph));
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++
++    proc_user_access_begin();
++    memset((void *)(uintptr_t)ph->p_vaddr, 0, (size_t)ph->p_memsz);
++    memcpy((void *)(uintptr_t)ph->p_vaddr,
++           (const void *)(uintptr_t)(blob->start + ph->p_offset),
++           (size_t)ph->p_filesz);
++    proc_user_access_end();
++
++    if (seg_start < load_lo) {
++      load_lo = seg_start;
++    }
++    if (seg_end > load_hi) {
++      load_hi = seg_end;
++    }
++  }
++
++  if (load_lo == ~0UL) {
++    return MYV_EINVAL;
++  }
++  if (proc_map_user_range(g_user_proc.image.user_stack_limit,
++                          g_user_proc.image.user_stack_top,
++                          PAGING_PAGE_READ | PAGING_PAGE_WRITE) != MYV_EOK) {
++    return MYV_ESTATE;
++  }
++
++  g_user_proc.image.load_base = load_lo;
++  g_user_proc.image.image_bytes = load_hi - load_lo;
++  g_user_proc.seed.entry_pc = ehdr->e_entry;
++  g_user_proc.seed.user_sp_top = g_user_proc.image.user_stack_top;
++  g_loadtest_result.load_base = load_lo;
++  g_loadtest_result.load_end = load_hi;
++
++  g_user_frame.gpr[2] = g_user_proc.image.user_stack_top;
++  g_user_frame.gpr[10] = 0;
++  g_user_frame.gpr[11] = 0;
++  g_user_frame.sepc = ehdr->e_entry;
++  g_user_frame.sstatus = (csr_read_sstatus() | SSTATUS_SPIE) & ~SSTATUS_SPP;
++
++  return MYV_EOK;
++}
++
+ void proc_init(void) {
+   void *kernel_stack;
+ 
+   memset(&g_boot_proc, 0, sizeof(g_boot_proc));
++  memset(&g_user_proc, 0, sizeof(g_user_proc));
+   memset(&g_proc_model, 0, sizeof(g_proc_model));
++  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
+ 
+   kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
+   if (kernel_stack == 0) {
+@@ -70,6 +273,7 @@ void proc_init(void) {
+   g_proc_model.init_pid = g_boot_proc.pid;
+   g_proc_model.current_state = g_boot_proc.state;
+   g_proc_model.has_real_user_process = 0;
++  g_user_trap_active = 0;
+ 
+   log_printf("proc init: bootstrap task pid=%lu name=%s model=single-address-space placeholder user-image=%s\n",
+              g_boot_proc.pid, g_boot_proc.name,
+@@ -91,11 +295,98 @@ void proc_print_model(void) {
+              g_boot_proc.image.load_base);
+   log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
+              g_boot_proc.pid, g_boot_proc.name, proc_state_name(g_boot_proc.state));
+-  log_printf("  note: no real user process exists yet; current task is a bootstrap kernel placeholder only\n");
+-  log_printf("  deferred capabilities: no fork/exec/wait, no user-mode isolation, no context switch, no scheduler queue yet\n");
++  log_printf("  runtime note: loadtest can instantiate one transient embedded user task and return to kernel\n");
++  log_printf("  deferred capabilities: no fork/exec/wait, no user-mode isolation, no scheduler queue yet\n");
+   log_printf("  extension path: later context switch saves/restores PCB seed, loader fills image descriptor, scheduler moves state\n");
+ }
+ 
++int proc_run_loadtest(void) {
++  int rc = proc_prepare_user_process();
++
++  if (rc != MYV_EOK) {
++    log_printf("loadtest: loader preparation failed rc=%lu\n", (uint64_t)rc);
++    return rc;
++  }
++
++  g_user_proc.state = PROC_RUNNING;
++  g_current = &g_user_proc;
++  g_proc_model.current_pid = g_user_proc.pid;
++  g_proc_model.current_state = g_user_proc.state;
++  g_proc_model.has_real_user_process = 1;
++  g_user_trap_active = 1;
++
++  log_printf("loadtest: embedded loader found hello ELF and built a minimal user context\n");
++  log_printf("loadtest: entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
++             g_loadtest_result.entry,
++             g_loadtest_result.user_stack_limit,
++             g_loadtest_result.user_stack_top,
++             g_loadtest_result.load_base,
++             g_loadtest_result.load_end);
++  log_printf("loadtest: switching kernel -> user now\n");
++
++  proc_enter_user(&g_user_frame, &g_kernel_resume_frame, g_user_proc.kernel_stack_top);
++
++  g_user_trap_active = 0;
++  g_current = &g_boot_proc;
++  g_boot_proc.state = PROC_RUNNING;
++  g_proc_model.current_pid = g_boot_proc.pid;
++  g_proc_model.current_state = g_boot_proc.state;
++  g_user_proc.state = PROC_ZOMBIE;
++
++  log_printf("loadtest: returned to kernel exit_code=%lu bytes_written=%lu switched=%s\n",
++             (uint64_t)g_loadtest_result.exit_code,
++             g_loadtest_result.bytes_written,
++             g_loadtest_result.did_switch ? "yes" : "no");
++  log_printf("loadtest: this loader path uses embedded kernel data only; later filesystem stages will replace that source\n");
++  return MYV_EOK;
++}
++
++int proc_handle_user_trap(struct trap_frame *frame) {
++  uint64_t syscall_nr;
++
++  if (!g_user_trap_active) {
++    return 0;
++  }
++  if (frame->scause != 8UL) {
++    return 0;
++  }
++
++  syscall_nr = frame->gpr[17];
++  if (syscall_nr == PROC_SYSCALL_WRITE) {
++    uint64_t fd = frame->gpr[10];
++    const char *buf = (const char *)(uintptr_t)frame->gpr[11];
++    uint64_t len = frame->gpr[12];
++    uint64_t i;
++
++    frame->sepc += 4;
++    if (fd != 1) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++
++    proc_user_access_begin();
++    for (i = 0; i < len; ++i) {
++      console_putc(buf[i]);
++    }
++    proc_user_access_end();
++    g_loadtest_result.bytes_written += len;
++    frame->gpr[10] = len;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_EXIT) {
++    g_loadtest_result.exit_code = (int)frame->gpr[10];
++    g_loadtest_result.completed = 1;
++    g_loadtest_result.did_switch = 1;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  frame->sepc += 4;
++  frame->gpr[10] = (uint64_t)-1;
++  return 1;
++}
++
+ const struct process *proc_current(void) {
+   return g_current;
+ }
+diff --git a/kernel/proc/user_enter.S b/kernel/proc/user_enter.S
+new file mode 100644
+index 0000000..6eb0b51
+--- /dev/null
++++ b/kernel/proc/user_enter.S
+@@ -0,0 +1,122 @@
++    .equ TF_RA,       8
++    .equ TF_SP,      16
++    .equ TF_GP,      24
++    .equ TF_TP,      32
++    .equ TF_T0,      40
++    .equ TF_T1,      48
++    .equ TF_T2,      56
++    .equ TF_S0,      64
++    .equ TF_S1,      72
++    .equ TF_A0,      80
++    .equ TF_A1,      88
++    .equ TF_A2,      96
++    .equ TF_A3,     104
++    .equ TF_A4,     112
++    .equ TF_A5,     120
++    .equ TF_A6,     128
++    .equ TF_A7,     136
++    .equ TF_S2,     144
++    .equ TF_S3,     152
++    .equ TF_S4,     160
++    .equ TF_S5,     168
++    .equ TF_S6,     176
++    .equ TF_S7,     184
++    .equ TF_S8,     192
++    .equ TF_S9,     200
++    .equ TF_S10,    208
++    .equ TF_S11,    216
++    .equ TF_T3,     224
++    .equ TF_T4,     232
++    .equ TF_T5,     240
++    .equ TF_T6,     248
++    .equ TF_SSTATUS, 256
++    .equ TF_SEPC,   264
++    .equ TF_SCAUSE, 272
++    .equ TF_STVAL,  280
++
++    .section .text, "ax"
++    .globl proc_enter_user
++proc_enter_user:
++    sd ra, TF_RA(a1)
++    sd sp, TF_SP(a1)
++    sd gp, TF_GP(a1)
++    sd tp, TF_TP(a1)
++    sd t0, TF_T0(a1)
++    sd t1, TF_T1(a1)
++    sd t2, TF_T2(a1)
++    sd s0, TF_S0(a1)
++    sd s1, TF_S1(a1)
++    sd a0, TF_A0(a1)
++    sd a1, TF_A1(a1)
++    sd a2, TF_A2(a1)
++    sd a3, TF_A3(a1)
++    sd a4, TF_A4(a1)
++    sd a5, TF_A5(a1)
++    sd a6, TF_A6(a1)
++    sd a7, TF_A7(a1)
++    sd s2, TF_S2(a1)
++    sd s3, TF_S3(a1)
++    sd s4, TF_S4(a1)
++    sd s5, TF_S5(a1)
++    sd s6, TF_S6(a1)
++    sd s7, TF_S7(a1)
++    sd s8, TF_S8(a1)
++    sd s9, TF_S9(a1)
++    sd s10, TF_S10(a1)
++    sd s11, TF_S11(a1)
++    sd t3, TF_T3(a1)
++    sd t4, TF_T4(a1)
++    sd t5, TF_T5(a1)
++    sd t6, TF_T6(a1)
++
++    csrr t0, sstatus
++    ori t0, t0, 0x100
++    sd t0, TF_SSTATUS(a1)
++    la t0, .Lresume_kernel
++    sd t0, TF_SEPC(a1)
++    sd zero, TF_SCAUSE(a1)
++    sd zero, TF_STVAL(a1)
++
++    csrw sscratch, a2
++
++    ld t0, TF_SSTATUS(a0)
++    csrw sstatus, t0
++    ld t0, TF_SEPC(a0)
++    csrw sepc, t0
++
++    ld ra, TF_RA(a0)
++    ld sp, TF_SP(a0)
++    ld gp, TF_GP(a0)
++    ld tp, TF_TP(a0)
++    ld t0, TF_T0(a0)
++    ld t1, TF_T1(a0)
++    ld t2, TF_T2(a0)
++    ld s0, TF_S0(a0)
++    ld s1, TF_S1(a0)
++    ld a1, TF_A1(a0)
++    ld a2, TF_A2(a0)
++    ld a3, TF_A3(a0)
++    ld a4, TF_A4(a0)
++    ld a5, TF_A5(a0)
++    ld a6, TF_A6(a0)
++    ld a7, TF_A7(a0)
++    ld s2, TF_S2(a0)
++    ld s3, TF_S3(a0)
++    ld s4, TF_S4(a0)
++    ld s5, TF_S5(a0)
++    ld s6, TF_S6(a0)
++    ld s7, TF_S7(a0)
++    ld s8, TF_S8(a0)
++    ld s9, TF_S9(a0)
++    ld s10, TF_S10(a0)
++    ld s11, TF_S11(a0)
++    ld t3, TF_T3(a0)
++    ld t4, TF_T4(a0)
++    ld t5, TF_T5(a0)
++    ld t6, TF_T6(a0)
++    ld a0, TF_A0(a0)
++
++    sret
++
++.Lresume_kernel:
++    ret
+\ No newline at end of file
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index 3ba2db5..d8a0037 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -38,13 +38,14 @@ static void cmd_paging(struct shell_context *ctx);
+ static void cmd_heaptest(struct shell_context *ctx);
+ static void cmd_psmodel(struct shell_context *ctx);
+ static void cmd_uappinfo(struct shell_context *ctx);
++static void cmd_loadtest(struct shell_context *ctx);
+ 
+ static const struct shell_command g_commands[] = {
+     {"help", "show available kernel shell commands", cmd_help},
+     {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
+     {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
+     {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
+-    {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
++    {"exptest", "trigger a controlled illegal instruction trap and print trap registers", cmd_exptest},
+     {"irqstat", "show registered IRQ lines and controller summary", cmd_irqstat},
+     {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
+     {"raminfo", "show DTB-derived RAM bounds and page allocator region", cmd_raminfo},
+@@ -53,6 +54,7 @@ static const struct shell_command g_commands[] = {
+     {"heaptest", "exercise kmalloc/kfree on the formal paged kernel heap", cmd_heaptest},
+     {"psmodel", "show the first-version process model summary", cmd_psmodel},
+     {"uappinfo", "show the embedded hello-world user ELF summary", cmd_uappinfo},
++    {"loadtest", "load the embedded hello-world ELF, switch to user mode, and return", cmd_loadtest},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -141,6 +143,11 @@ static void cmd_uappinfo(struct shell_context *ctx) {
+   uapp_print_info();
+ }
+ 
++static void cmd_loadtest(struct shell_context *ctx) {
++  (void)ctx;
++  proc_run_loadtest();
++}
++
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+ 
+diff --git a/kernel/uapp/uapp.c b/kernel/uapp/uapp.c
+index d809778..5ddd3f7 100644
+--- a/kernel/uapp/uapp.c
++++ b/kernel/uapp/uapp.c
+@@ -2,26 +2,11 @@
+ #include "paging.h"
+ #include "uapp.h"
+ 
+-struct elf64_ehdr {
+-  unsigned char e_ident[16];
+-  uint16_t e_type;
+-  uint16_t e_machine;
+-  uint32_t e_version;
+-  uint64_t e_entry;
+-  uint64_t e_phoff;
+-  uint64_t e_shoff;
+-  uint32_t e_flags;
+-  uint16_t e_ehsize;
+-  uint16_t e_phentsize;
+-  uint16_t e_phnum;
+-  uint16_t e_shentsize;
+-  uint16_t e_shnum;
+-  uint16_t e_shstrndx;
+-};
+-
+ extern const uint8_t _binary_build_user_hello_elf_start[];
+ extern const uint8_t _binary_build_user_hello_elf_end[];
+ 
++static struct uapp_blob g_hello_blob;
++
+ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
+   if (size < sizeof(struct elf64_ehdr)) {
+     return 0;
+@@ -32,20 +17,26 @@ static int uapp_has_valid_elf(const struct elf64_ehdr *ehdr, uint64_t size) {
+          ehdr->e_ident[3] == 'F';
+ }
+ 
++const struct uapp_blob *uapp_hello_blob(void) {
++  g_hello_blob.start = _binary_build_user_hello_elf_start;
++  g_hello_blob.end = _binary_build_user_hello_elf_end;
++  g_hello_blob.ehdr = (const struct elf64_ehdr *)(const void *)g_hello_blob.start;
++  g_hello_blob.size = (uint64_t)(uintptr_t)(g_hello_blob.end - g_hello_blob.start);
++  return &g_hello_blob;
++}
++
+ void uapp_print_info(void) {
+-  const uint8_t *start = _binary_build_user_hello_elf_start;
+-  const uint8_t *end = _binary_build_user_hello_elf_end;
+-  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)start;
+-  uint64_t size = (uint64_t)(uintptr_t)(end - start);
++  const struct uapp_blob *blob = uapp_hello_blob();
++  const struct elf64_ehdr *ehdr = blob->ehdr;
+ 
+   log_printf("embedded user app:\n");
+   log_printf("  name=hello\n");
+   log_printf("  source=user/apps/hello.c runtime=user/lib/start.S,user/lib/syscall.c,user/lib/printf.c\n");
+   log_printf("  embedding: raw ELF bytes are linked into the kernel data area, not loaded from a filesystem\n");
+   log_printf("  kernel image location=[0x%lx,0x%lx) size=%lu\n",
+-             (uint64_t)(uintptr_t)start, (uint64_t)(uintptr_t)end, size);
++             (uint64_t)(uintptr_t)blob->start, (uint64_t)(uintptr_t)blob->end, blob->size);
+ 
+-  if (!uapp_has_valid_elf(ehdr, size)) {
++  if (!uapp_has_valid_elf(ehdr, blob->size)) {
+     log_printf("  elf status=invalid or truncated\n");
+     return;
+   }
+diff --git a/kernel/utils/string.c b/kernel/utils/string.c
+index 8f8ba1d..a566d17 100644
+--- a/kernel/utils/string.c
++++ b/kernel/utils/string.c
+@@ -45,6 +45,17 @@ void *memset(void *dst, int value, size_t len) {
+   return dst;
+ }
+ 
++void *memcpy(void *dst, const void *src, size_t len) {
++  size_t i;
++  unsigned char *d = (unsigned char *)dst;
++  const unsigned char *s = (const unsigned char *)src;
++
++  for (i = 0; i < len; ++i) {
++    d[i] = s[i];
++  }
++  return dst;
++}
++
+ static void format_put_unsigned(format_putc_fn putc_fn, void *ctx, uint64_t value,
+                                 unsigned base, int min_width) {
+   char buf[32];
+-- 
+2.34.1
+

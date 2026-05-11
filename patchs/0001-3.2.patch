@@ -1,0 +1,407 @@
+From 6b84e8878d4b1b4bd6e4e1ba76d13526a74cbf4d Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Wed, 8 Apr 2026 00:08:18 +0800
+Subject: [PATCH] 3.2
+
+---
+ Makefile                |   1 +
+ kernel/include/csr.h    |  14 ++++
+ kernel/include/paging.h |  30 +++++++
+ kernel/main.c           |   5 +-
+ kernel/mm/paging.c      | 181 ++++++++++++++++++++++++++++++++++++++++
+ kernel/shell/shell.c    |   8 ++
+ linker.ld               |  14 +++-
+ 7 files changed, 248 insertions(+), 5 deletions(-)
+ create mode 100644 kernel/include/paging.h
+ create mode 100644 kernel/mm/paging.c
+
+diff --git a/Makefile b/Makefile
+index bd386a8..d832bf8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,6 +28,7 @@ C_SRCS := \
+ 	kernel/hal/trap.c \
+ 	kernel/dev/platform_irq.c \
+ 	kernel/mm/page_alloc.c \
++	kernel/mm/paging.c \
+ 	kernel/shell/shell.c \
+ 	kernel/utils/string.c
+ 
+diff --git a/kernel/include/csr.h b/kernel/include/csr.h
+index 8672490..ab1fb21 100644
+--- a/kernel/include/csr.h
++++ b/kernel/include/csr.h
+@@ -43,6 +43,12 @@ static inline uint64_t csr_read_sie(void) {
+   return value;
+ }
+ 
++static inline uint64_t csr_read_satp(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, satp" : "=r"(value));
++  return value;
++}
++
+ static inline uint64_t csr_read_time(void) {
+   uint64_t value;
+   __asm__ volatile("rdtime %0" : "=r"(value));
+@@ -57,6 +63,10 @@ static inline void csr_write_sscratch(uint64_t value) {
+   __asm__ volatile("csrw sscratch, %0" :: "r"(value));
+ }
+ 
++static inline void csr_write_satp(uint64_t value) {
++  __asm__ volatile("csrw satp, %0" :: "r"(value));
++}
++
+ static inline void csr_set_sstatus_bits(uint64_t mask) {
+   __asm__ volatile("csrs sstatus, %0" :: "r"(mask));
+ }
+@@ -69,4 +79,8 @@ static inline void csr_clear_sie_bits(uint64_t mask) {
+   __asm__ volatile("csrc sie, %0" :: "r"(mask));
+ }
+ 
++static inline void csr_sfence_vma(void) {
++  __asm__ volatile("sfence.vma zero, zero" ::: "memory");
++}
++
+ #endif
+\ No newline at end of file
+diff --git a/kernel/include/paging.h b/kernel/include/paging.h
+new file mode 100644
+index 0000000..4ab98d3
+--- /dev/null
++++ b/kernel/include/paging.h
+@@ -0,0 +1,30 @@
++#ifndef MYVIBEOS_PAGING_H
++#define MYVIBEOS_PAGING_H
++
++#include "types.h"
++
++#define PAGING_MMIO_BASE 0x00000000UL
++#define PAGING_MMIO_END  0x40000000UL
++#define PAGING_USER_LOAD_BASE 0x0000000040000000UL
++#define PAGING_USER_LOAD_END  0x0000000080000000UL
++#define PAGING_USER_STACK_TOP 0x0000003ffffff000UL
++
++struct paging_info {
++  uint64_t satp_value;
++  uint64_t root_pt_pa;
++  uint64_t mapped_pages;
++  uint64_t mmio_base;
++  uint64_t mmio_end;
++  uint64_t kernel_va_base;
++  uint64_t kernel_va_end;
++  uint64_t ram_identity_base;
++  uint64_t ram_identity_end;
++  int enabled;
++};
++
++void paging_init(void);
++void paging_enable(void);
++void paging_print_status(void);
++const struct paging_info *paging_get_info(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/main.c b/kernel/main.c
+index 9983127..428f7ec 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -5,6 +5,7 @@
+ #include "irq.h"
+ #include "log.h"
+ #include "mm.h"
++#include "paging.h"
+ #include "shell.h"
+ #include "trap.h"
+ 
+@@ -12,12 +13,14 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage3.1 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage3.2 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+   trap_init();
+   mm_init(fdt_addr);
++  paging_init();
++  paging_enable();
+   irq_init();
+   clock_init();
+   irq_enable_cpu();
+diff --git a/kernel/mm/paging.c b/kernel/mm/paging.c
+new file mode 100644
+index 0000000..55776b2
+--- /dev/null
++++ b/kernel/mm/paging.c
+@@ -0,0 +1,181 @@
++#include "csr.h"
++#include "debug.h"
++#include "log.h"
++#include "mm.h"
++#include "paging.h"
++
++extern uint64_t __text_start;
++extern uint64_t __text_end;
++extern uint64_t __rodata_start;
++extern uint64_t __rodata_end;
++extern uint64_t __data_start;
++extern uint64_t __data_end;
++extern uint64_t __bss_start;
++extern uint64_t __bss_end;
++extern uint64_t __kernel_end;
++
++#define SATP_MODE_SV39 8UL
++#define SATP_MODE_SHIFT 60
++#define PTE_V (1UL << 0)
++#define PTE_R (1UL << 1)
++#define PTE_W (1UL << 2)
++#define PTE_X (1UL << 3)
++#define PTE_A (1UL << 6)
++#define PTE_D (1UL << 7)
++#define PAGE_SHIFT 12UL
++#define VPN_MASK 0x1ffUL
++
++typedef uint64_t pte_t;
++
++struct mmio_range {
++  uint64_t start;
++  uint64_t end;
++};
++
++static const struct mmio_range g_mmio_ranges[] = {
++    {0x02000000UL, 0x02100000UL},
++    {0x0c000000UL, 0x10000000UL},
++    {0x10000000UL, 0x10100000UL},
++};
++
++static struct paging_info g_paging_info;
++static pte_t *g_root_pt;
++
++static uint64_t align_up(uint64_t value, uint64_t align) {
++  return (value + align - 1) & ~(align - 1);
++}
++
++static uint64_t align_down(uint64_t value, uint64_t align) {
++  return value & ~(align - 1);
++}
++
++static uint64_t pte_make_table(uint64_t pa) {
++  return ((pa >> PAGE_SHIFT) << 10) | PTE_V;
++}
++
++static uint64_t pte_make_leaf(uint64_t pa, uint64_t flags) {
++  return ((pa >> PAGE_SHIFT) << 10) | flags | PTE_V | PTE_A | PTE_D;
++}
++
++static pte_t *pte_next_table(pte_t *table, uint64_t va, int level, int create) {
++  uint64_t index = (va >> (PAGE_SHIFT + 9UL * (uint64_t)level)) & VPN_MASK;
++  pte_t entry = table[index];
++
++  if ((entry & PTE_V) != 0) {
++    return (pte_t *)(uintptr_t)(((entry >> 10) << PAGE_SHIFT));
++  }
++
++  if (!create) {
++    return 0;
++  }
++
++  {
++    uint64_t new_page = page_alloc();
++    MYV_ASSERT(new_page != 0);
++    table[index] = pte_make_table(new_page);
++    return (pte_t *)(uintptr_t)new_page;
++  }
++}
++
++static void paging_map_page(uint64_t va, uint64_t pa, uint64_t flags) {
++  pte_t *l2 = g_root_pt;
++  pte_t *l1 = pte_next_table(l2, va, 2, 1);
++  pte_t *l0 = pte_next_table(l1, va, 1, 1);
++  uint64_t index = (va >> PAGE_SHIFT) & VPN_MASK;
++
++  MYV_ASSERT(l0 != 0);
++  l0[index] = pte_make_leaf(pa, flags);
++  ++g_paging_info.mapped_pages;
++}
++
++static void paging_map_identity_range(uint64_t start, uint64_t end, uint64_t flags) {
++  uint64_t va;
++
++  for (va = align_down(start, PAGE_SIZE); va < align_up(end, PAGE_SIZE); va += PAGE_SIZE) {
++    paging_map_page(va, va, flags);
++  }
++}
++
++void paging_init(void) {
++  const struct ram_info *ram = mm_get_ram_info();
++  uint64_t root_page;
++  size_t i;
++
++  root_page = page_alloc();
++  MYV_ASSERT(root_page != 0);
++  g_root_pt = (pte_t *)(uintptr_t)root_page;
++
++  g_paging_info.root_pt_pa = root_page;
++  g_paging_info.mapped_pages = 0;
++  g_paging_info.mmio_base = g_mmio_ranges[0].start;
++  g_paging_info.mmio_end = g_mmio_ranges[2].end;
++  g_paging_info.kernel_va_base = (uint64_t)(uintptr_t)&__text_start;
++  g_paging_info.kernel_va_end = (uint64_t)(uintptr_t)&__kernel_end;
++  g_paging_info.ram_identity_base = ram->ram_base;
++  g_paging_info.ram_identity_end = ram->ram_end;
++  g_paging_info.enabled = 0;
++  g_paging_info.satp_value = 0;
++
++  for (i = 0; i < sizeof(g_mmio_ranges) / sizeof(g_mmio_ranges[0]); ++i) {
++    paging_map_identity_range(g_mmio_ranges[i].start, g_mmio_ranges[i].end, PTE_R | PTE_W);
++  }
++  paging_map_identity_range((uint64_t)(uintptr_t)&__text_start,
++                            (uint64_t)(uintptr_t)&__text_end,
++                            PTE_R | PTE_X);
++  paging_map_identity_range((uint64_t)(uintptr_t)&__rodata_start,
++                            (uint64_t)(uintptr_t)&__rodata_end,
++                            PTE_R);
++  paging_map_identity_range((uint64_t)(uintptr_t)&__data_start,
++                            (uint64_t)(uintptr_t)&__kernel_end,
++                            PTE_R | PTE_W);
++  paging_map_identity_range(ram->alloc_base, ram->alloc_end, PTE_R | PTE_W);
++  if (ram->dtb_size != 0) {
++    paging_map_identity_range(ram->dtb_addr, ram->dtb_addr + ram->dtb_size, PTE_R);
++  }
++
++  log_printf("paging init: root_pt=0x%lx mapped_pages=%lu strategy=identity-sv39\n",
++             g_paging_info.root_pt_pa, g_paging_info.mapped_pages);
++}
++
++void paging_enable(void) {
++  uint64_t satp = (SATP_MODE_SV39 << SATP_MODE_SHIFT) |
++                  (g_paging_info.root_pt_pa >> PAGE_SHIFT);
++
++  csr_write_satp(satp);
++  csr_sfence_vma();
++  g_paging_info.satp_value = csr_read_satp();
++  g_paging_info.enabled = ((g_paging_info.satp_value >> SATP_MODE_SHIFT) == SATP_MODE_SV39);
++
++  log_printf("paging enable: satp=0x%lx enabled=%s\n",
++             g_paging_info.satp_value,
++             g_paging_info.enabled ? "yes" : "no");
++}
++
++void paging_print_status(void) {
++  uint64_t satp = csr_read_satp();
++  uint64_t mode = satp >> SATP_MODE_SHIFT;
++
++  log_printf("paging status:\n");
++  log_printf("  satp=0x%lx mode=%s\n", satp, mode == SATP_MODE_SV39 ? "Sv39" : "bare/other");
++  log_printf("  enabled=%s translation=%s\n",
++             mode == SATP_MODE_SV39 ? "yes" : "no",
++             "identity mapping for kernel RAM and selected MMIO windows");
++  log_printf("  root_pt_pa=0x%lx mapped_pages=%lu\n",
++             g_paging_info.root_pt_pa, g_paging_info.mapped_pages);
++  log_printf("  kernel layout: text RX [0x%lx,0x%lx) rodata R [0x%lx,0x%lx) data+bss RW [0x%lx,0x%lx)\n",
++             (uint64_t)(uintptr_t)&__text_start, (uint64_t)(uintptr_t)&__text_end,
++             (uint64_t)(uintptr_t)&__rodata_start, (uint64_t)(uintptr_t)&__rodata_end,
++             (uint64_t)(uintptr_t)&__data_start, (uint64_t)(uintptr_t)&__kernel_end);
++  log_printf("  mmio windows: timer-local [0x%lx,0x%lx) irq/virtio [0x%lx,0x%lx) uart/virtio [0x%lx,0x%lx)\n",
++             g_mmio_ranges[0].start, g_mmio_ranges[0].end,
++             g_mmio_ranges[1].start, g_mmio_ranges[1].end,
++             g_mmio_ranges[2].start, g_mmio_ranges[2].end);
++  log_printf("  future user VA convention: load [0x%lx,0x%lx) stack_top=0x%lx\n",
++             (uint64_t)PAGING_USER_LOAD_BASE, (uint64_t)PAGING_USER_LOAD_END,
++             (uint64_t)PAGING_USER_STACK_TOP);
++  log_printf("  switch-over: satp written after page tables are built, then sfence.vma executed\n");
++}
++
++const struct paging_info *paging_get_info(void) {
++  return &g_paging_info;
++}
+\ No newline at end of file
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index 8bf8a5e..dee0a10 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -3,6 +3,7 @@
+ #include "irq.h"
+ #include "log.h"
+ #include "mm.h"
++#include "paging.h"
+ #include "sbi.h"
+ #include "shell.h"
+ #include "string.h"
+@@ -30,6 +31,7 @@ static void cmd_irqstat(struct shell_context *ctx);
+ static void cmd_ticks(struct shell_context *ctx);
+ static void cmd_raminfo(struct shell_context *ctx);
+ static void cmd_simplememtest(struct shell_context *ctx);
++static void cmd_paging(struct shell_context *ctx);
+ 
+ static const struct shell_command g_commands[] = {
+     {"help", "show available kernel shell commands", cmd_help},
+@@ -41,6 +43,7 @@ static const struct shell_command g_commands[] = {
+     {"ticks", "show timer tick count and recent clock event summary", cmd_ticks},
+     {"raminfo", "show DTB-derived RAM bounds and page allocator region", cmd_raminfo},
+     {"simplememtest", "allocate 4 pages then free them in reverse order", cmd_simplememtest},
++    {"paging", "show satp, Sv39 mode, layout summary, and paging state", cmd_paging},
+ };
+ 
+ static void shell_prompt(void) {
+@@ -109,6 +112,11 @@ static void cmd_simplememtest(struct shell_context *ctx) {
+   mm_run_simple_memtest();
+ }
+ 
++static void cmd_paging(struct shell_context *ctx) {
++  (void)ctx;
++  paging_print_status();
++}
++
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+ 
+diff --git a/linker.ld b/linker.ld
+index ddf94f0..54b93ec 100644
+--- a/linker.ld
++++ b/linker.ld
+@@ -11,28 +11,34 @@ SECTIONS
+     . = ALIGN(4);
+     KEEP(*(.text.trap))
+     *(.text .text.*)
++    . = ALIGN(4K);
+     __text_end = .;
+   }
+ 
+-  .rodata : ALIGN(16) {
++  .rodata : ALIGN(4K) {
+     __rodata_start = .;
+     *(.rodata .rodata.*)
++    . = ALIGN(4K);
+     __rodata_end = .;
+   }
+ 
+-  .data : ALIGN(16) {
++  .data : ALIGN(4K) {
+     __data_start = .;
+     *(.data .data.*)
++    *(.sdata .sdata.*)
++    . = ALIGN(4K);
+     __data_end = .;
+   }
+ 
+-  .bss : ALIGN(16) {
++  .bss : ALIGN(4K) {
+     __bss_start = .;
++    *(.sbss .sbss.*)
+     *(.bss .bss.*)
+     *(COMMON)
++    . = ALIGN(4K);
+     __bss_end = .;
+   }
+ 
+-  . = ALIGN(16);
++  . = ALIGN(4K);
+   __kernel_end = .;
+ }
+\ No newline at end of file
+-- 
+2.34.1
+

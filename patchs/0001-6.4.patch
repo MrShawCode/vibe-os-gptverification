@@ -1,0 +1,3074 @@
+From 6a457c5fbea149b8097369f84746424142057282 Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Thu, 9 Apr 2026 10:16:44 +0800
+Subject: [PATCH] 6.4
+
+---
+ Makefile                        |   44 +-
+ host-tools/make_fat32_layout.py |  367 +++---
+ kernel/fs/fat32.c               |  152 +++
+ kernel/include/fat32.h          |    5 +-
+ kernel/include/proc.h           |    1 +
+ kernel/main.c                   |    7 +-
+ kernel/proc/proc.c              | 2091 ++++++++++++++++++-------------
+ user/apps/ush.c                 |  193 +++
+ user/lib/syscall.c              |   30 +-
+ user/lib/syscall.h              |   12 +
+ 10 files changed, 1835 insertions(+), 1067 deletions(-)
+ create mode 100644 user/apps/ush.c
+
+diff --git a/Makefile b/Makefile
+index e93e561..aacf4f1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -4,9 +4,15 @@ ELF := $(BUILD_DIR)/$(PROJECT).elf
+ MAP := $(BUILD_DIR)/$(PROJECT).map
+ DISK_IMG := $(BUILD_DIR)/disk64.img
+ USER_BUILD_DIR := $(BUILD_DIR)/user
+-USER_APP := pcdemo
+-USER_ELF := $(USER_BUILD_DIR)/$(USER_APP).elf
+-USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_APP)_embed.o
++USER_EMBED_APP := pcdemo
++USER_FS_APPS := ush hello pcdemo
++USER_FS_ELFS := $(addprefix $(USER_BUILD_DIR)/,$(addsuffix .elf,$(USER_FS_APPS)))
++USER_EMBED_ELF := $(USER_BUILD_DIR)/$(USER_EMBED_APP).elf
++USER_EMBED_OBJ := $(USER_BUILD_DIR)/$(USER_EMBED_APP)_embed.o
++USER_COMMON_C_OBJS := $(USER_BUILD_DIR)/common/user/lib/syscall.o $(USER_BUILD_DIR)/common/user/lib/printf.o
++USER_COMMON_ASM_OBJS := $(USER_BUILD_DIR)/common/user/lib/start.o
++USER_COMMON_OBJS := $(USER_COMMON_C_OBJS) $(USER_COMMON_ASM_OBJS)
++USER_APP_OBJS := $(addprefix $(USER_BUILD_DIR)/apps/,$(addsuffix .o,$(USER_FS_APPS)))
+ 
+ CROSS ?= riscv64-linux-gnu-
+ CC := $(CROSS)gcc
+@@ -54,19 +60,9 @@ ASM_SRCS := \
+ 	kernel/boot/trap_entry.S \
+ 	kernel/proc/user_enter.S
+ 
+-USER_C_SRCS := \
+-	user/apps/$(USER_APP).c \
+-	user/lib/syscall.c \
+-	user/lib/printf.c
+-
+-USER_ASM_SRCS := \
+-	user/lib/start.S
+-
+ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
+ 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
+ 	$(USER_EMBED_OBJ)
+-USER_OBJS := $(patsubst %.c,$(USER_BUILD_DIR)/%.o,$(USER_C_SRCS)) \
+-	$(patsubst %.S,$(USER_BUILD_DIR)/%.o,$(USER_ASM_SRCS))
+ 
+ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
+ 	-drive file=$(DISK_IMG),if=none,format=raw,id=vd0 \
+@@ -77,20 +73,20 @@ QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default \
+ 
+ all: $(ELF) $(DISK_IMG)
+ 
+-$(ELF): $(OBJS) linker.ld $(USER_ELF) | $(BUILD_DIR)
+-	$(LD) $(CFLAGS) $(filter-out $(USER_ELF),$(OBJS)) $(LDFLAGS) -o $@
++$(ELF): $(OBJS) linker.ld $(USER_FS_ELFS) | $(BUILD_DIR)
++	$(LD) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
+ 
+-$(USER_ELF): $(USER_OBJS) user/linker.ld | $(USER_BUILD_DIR)
+-	$(LD) $(USER_CFLAGS) $(USER_OBJS) $(USER_LDFLAGS) -o $@
++$(USER_BUILD_DIR)/%.elf: $(USER_BUILD_DIR)/apps/%.o $(USER_COMMON_OBJS) user/linker.ld | $(USER_BUILD_DIR)
++	$(LD) $(USER_CFLAGS) $< $(USER_COMMON_OBJS) $(USER_LDFLAGS) -o $@
+ 
+-$(USER_EMBED_OBJ): $(USER_ELF) | $(USER_BUILD_DIR)
++$(USER_EMBED_OBJ): $(USER_EMBED_ELF) | $(USER_BUILD_DIR)
+ 	$(OBJCOPY) -I binary -O elf64-littleriscv -B riscv:rv64 \
+ 		--rename-section .data=.data.uapp,alloc,load,data,contents \
+ 		$< $@
+ 
+-$(DISK_IMG): host-tools/make_fat32_layout.py | $(BUILD_DIR)
++$(DISK_IMG): host-tools/make_fat32_layout.py $(USER_FS_ELFS) | $(BUILD_DIR)
+ 	truncate -s 64M $@
+-	$(PYTHON) host-tools/make_fat32_layout.py $@
++	$(PYTHON) host-tools/make_fat32_layout.py $@ $(USER_FS_ELFS)
+ 
+ $(BUILD_DIR)/%.o: %.c
+ 	@mkdir -p $(dir $@)
+@@ -100,11 +96,15 @@ $(BUILD_DIR)/%.o: %.S
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(CFLAGS) -c $< -o $@
+ 
+-$(USER_BUILD_DIR)/%.o: %.c
++$(USER_BUILD_DIR)/apps/%.o: user/apps/%.c
++	@mkdir -p $(dir $@)
++	$(CC) $(USER_CFLAGS) -c $< -o $@
++
++$(USER_BUILD_DIR)/common/%.o: %.c
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(USER_CFLAGS) -c $< -o $@
+ 
+-$(USER_BUILD_DIR)/%.o: %.S
++$(USER_BUILD_DIR)/common/%.o: %.S
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(USER_CFLAGS) -c $< -o $@
+ 
+diff --git a/host-tools/make_fat32_layout.py b/host-tools/make_fat32_layout.py
+index 53bb928..6a06c96 100644
+--- a/host-tools/make_fat32_layout.py
++++ b/host-tools/make_fat32_layout.py
+@@ -1,161 +1,206 @@
+-#!/usr/bin/env python3
+-import os
+-import struct
+-import sys
+-
+-SECTOR_SIZE = 512
+-TOTAL_SECTORS = 131072
+-RESERVED_SECTORS = 32
+-FAT_COUNT = 2
+-SECTORS_PER_CLUSTER = 1
+-SECTORS_PER_FAT = 1024
+-ROOT_CLUSTER = 2
+-LABEL = b"MYVIBEOS   "
+-
+-CLUSTER_BIN = 3
+-CLUSTER_ETC = 4
+-CLUSTER_TMP = 5
+-CLUSTER_MOTD = 6
+-CLUSTER_README = 7
+-
+-MOTD = b"MyVibeOS FAT32 demo volume."
+-README = b"/bin is reserved for later user programs."
+-
+-
+-def put_le16(buf, offset, value):
+-    buf[offset:offset + 2] = struct.pack("<H", value)
+-
+-
+-def put_le32(buf, offset, value):
+-    buf[offset:offset + 4] = struct.pack("<I", value)
+-
+-
+-def mk_short(name):
+-    base, dot, ext = name.partition('.')
+-    base = base.upper().encode('ascii')[:8].ljust(8, b' ')
+-    ext = ext.upper().encode('ascii')[:3].ljust(3, b' ')
+-    return base + ext
+-
+-
+-def dirent(name, attr, cluster, size):
+-    entry = bytearray(32)
+-    entry[0:11] = mk_short(name)
+-    entry[11] = attr
+-    put_le16(entry, 20, (cluster >> 16) & 0xffff)
+-    put_le16(entry, 26, cluster & 0xffff)
+-    put_le32(entry, 28, size)
+-    return bytes(entry)
+-
+-
+-def dot_entry(name, cluster):
+-    entry = bytearray(32)
+-    if name == '.':
+-        entry[0:11] = b'.          '
+-    else:
+-        entry[0:11] = b'..         '
+-    entry[11] = 0x10
+-    put_le16(entry, 20, (cluster >> 16) & 0xffff)
+-    put_le16(entry, 26, cluster & 0xffff)
+-    return bytes(entry)
+-
+-
+-def write_sector(f, lba, data):
+-    if len(data) > SECTOR_SIZE:
+-        raise ValueError("sector overflow")
+-    f.seek(lba * SECTOR_SIZE)
+-    f.write(data.ljust(SECTOR_SIZE, b'\x00'))
+-
+-
+-def write_cluster(f, cluster, data):
+-    data_start = RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT
+-    lba = data_start + (cluster - 2) * SECTORS_PER_CLUSTER
+-    write_sector(f, lba, data)
+-
+-
+-def main(path):
+-    size = os.path.getsize(path)
+-    if size != TOTAL_SECTORS * SECTOR_SIZE:
+-        raise SystemExit(f"expected 64 MiB image, got {size} bytes")
+-
+-    boot = bytearray(SECTOR_SIZE)
+-    boot[0:3] = b'\xeb\x58\x90'
+-    boot[3:11] = b'MYVIBEOS'
+-    put_le16(boot, 11, SECTOR_SIZE)
+-    boot[13] = SECTORS_PER_CLUSTER
+-    put_le16(boot, 14, RESERVED_SECTORS)
+-    boot[16] = FAT_COUNT
+-    put_le16(boot, 17, 0)
+-    put_le16(boot, 19, 0)
+-    boot[21] = 0xF8
+-    put_le16(boot, 22, 0)
+-    put_le16(boot, 24, 63)
+-    put_le16(boot, 26, 255)
+-    put_le32(boot, 28, 0)
+-    put_le32(boot, 32, TOTAL_SECTORS)
+-    put_le32(boot, 36, SECTORS_PER_FAT)
+-    put_le16(boot, 40, 0)
+-    put_le16(boot, 42, 0)
+-    put_le32(boot, 44, ROOT_CLUSTER)
+-    put_le16(boot, 48, 1)
+-    put_le16(boot, 50, 6)
+-    boot[64] = 0x80
+-    boot[66] = 0x29
+-    put_le32(boot, 67, 0x20260408)
+-    boot[71:82] = LABEL
+-    boot[82:90] = b'FAT32   '
+-    put_le16(boot, 510, 0xAA55)
+-
+-    fsinfo = bytearray(SECTOR_SIZE)
+-    put_le32(fsinfo, 0, 0x41615252)
+-    put_le32(fsinfo, 484, 0x61417272)
+-    put_le32(fsinfo, 488, TOTAL_SECTORS - (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) - 6)
+-    put_le32(fsinfo, 492, 8)
+-    put_le16(fsinfo, 510, 0xAA55)
+-
+-    fat = bytearray(SECTORS_PER_FAT * SECTOR_SIZE)
+-    entries = [0x0FFFFFF8, 0xFFFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF,
+-               0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF]
+-    for idx, value in enumerate(entries):
+-        put_le32(fat, idx * 4, value)
+-
+-    root = bytearray(SECTOR_SIZE)
+-    root[0:32] = dirent('BIN', 0x10, CLUSTER_BIN, 0)
+-    root[32:64] = dirent('ETC', 0x10, CLUSTER_ETC, 0)
+-    root[64:96] = dirent('TMP', 0x10, CLUSTER_TMP, 0)
+-
+-    bindir = bytearray(SECTOR_SIZE)
+-    bindir[0:32] = dot_entry('.', CLUSTER_BIN)
+-    bindir[32:64] = dot_entry('..', ROOT_CLUSTER)
+-    bindir[64:96] = dirent('README.TXT', 0x20, CLUSTER_README, len(README))
+-
+-    etcdir = bytearray(SECTOR_SIZE)
+-    etcdir[0:32] = dot_entry('.', CLUSTER_ETC)
+-    etcdir[32:64] = dot_entry('..', ROOT_CLUSTER)
+-    etcdir[64:96] = dirent('MOTD.TXT', 0x20, CLUSTER_MOTD, len(MOTD))
+-
+-    tmpdir = bytearray(SECTOR_SIZE)
+-    tmpdir[0:32] = dot_entry('.', CLUSTER_TMP)
+-    tmpdir[32:64] = dot_entry('..', ROOT_CLUSTER)
+-
+-    with open(path, 'r+b') as f:
+-        f.seek(0)
+-        f.write(b'\x00' * size)
+-        write_sector(f, 0, bytes(boot))
+-        write_sector(f, 1, bytes(fsinfo))
+-        write_sector(f, 6, bytes(boot))
+-        write_sector(f, 7, bytes(fsinfo))
+-        for fat_index in range(FAT_COUNT):
+-            f.seek((RESERVED_SECTORS + fat_index * SECTORS_PER_FAT) * SECTOR_SIZE)
+-            f.write(fat)
+-        write_cluster(f, ROOT_CLUSTER, bytes(root))
+-        write_cluster(f, CLUSTER_BIN, bytes(bindir))
+-        write_cluster(f, CLUSTER_ETC, bytes(etcdir))
+-        write_cluster(f, CLUSTER_TMP, bytes(tmpdir))
+-        write_cluster(f, CLUSTER_MOTD, MOTD)
+-        write_cluster(f, CLUSTER_README, README)
+-
+-
+-if __name__ == '__main__':
+-    if len(sys.argv) != 2:
+-        raise SystemExit('usage: make_fat32_layout.py <disk.img>')
+-    main(sys.argv[1])
++#!/usr/bin/env python3
++import os
++import struct
++import sys
++
++SECTOR_SIZE = 512
++TOTAL_SECTORS = 131072
++RESERVED_SECTORS = 32
++FAT_COUNT = 2
++SECTORS_PER_CLUSTER = 1
++SECTORS_PER_FAT = 1024
++ROOT_CLUSTER = 2
++LABEL = b"MYVIBEOS   "
++
++
++def put_le16(buf, offset, value):
++    buf[offset:offset + 2] = struct.pack("<H", value)
++
++
++def put_le32(buf, offset, value):
++    buf[offset:offset + 4] = struct.pack("<I", value)
++
++
++def mk_short(name):
++    base, dot, ext = name.partition('.')
++    base = base.upper().encode('ascii')[:8].ljust(8, b' ')
++    ext = ext.upper().encode('ascii')[:3].ljust(3, b' ')
++    return base + ext
++
++
++def dirent(name, attr, cluster, size):
++    entry = bytearray(32)
++    entry[0:11] = mk_short(name)
++    entry[11] = attr
++    put_le16(entry, 20, (cluster >> 16) & 0xffff)
++    put_le16(entry, 26, cluster & 0xffff)
++    put_le32(entry, 28, size)
++    return bytes(entry)
++
++
++def dot_entry(name, cluster):
++    entry = bytearray(32)
++    entry[0:11] = b'.          ' if name == '.' else b'..         '
++    entry[11] = 0x10
++    put_le16(entry, 20, (cluster >> 16) & 0xffff)
++    put_le16(entry, 26, cluster & 0xffff)
++    return bytes(entry)
++
++
++def write_sector(f, lba, data):
++    if len(data) > SECTOR_SIZE:
++        raise ValueError("sector overflow")
++    f.seek(lba * SECTOR_SIZE)
++    f.write(data.ljust(SECTOR_SIZE, b'\x00'))
++
++
++def write_cluster(f, cluster, data):
++    data_start = RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT
++    lba = data_start + (cluster - 2) * SECTORS_PER_CLUSTER
++    write_sector(f, lba, data)
++
++
++def split_clusters(data, cluster_size):
++    return [data[i:i + cluster_size] for i in range(0, len(data), cluster_size)] or [b'']
++
++
++def allocate_chain(fat_entries, count):
++    start = len(fat_entries)
++    for _ in range(count):
++        fat_entries.append(0)
++    for idx in range(start, start + count - 1):
++        fat_entries[idx] = idx + 1
++    fat_entries[start + count - 1] = 0x0FFFFFFF
++    return start
++
++
++def build_directory(entries):
++    data = bytearray(SECTOR_SIZE)
++    offset = 0
++    for item in entries:
++        data[offset:offset + 32] = item
++        offset += 32
++    return bytes(data)
++
++
++def main(argv):
++    if len(argv) < 2:
++        raise SystemExit('usage: make_fat32_layout.py <disk.img> [user-elf ...]')
++
++    image_path = argv[1]
++    user_paths = argv[2:]
++    size = os.path.getsize(image_path)
++    if size != TOTAL_SECTORS * SECTOR_SIZE:
++        raise SystemExit(f"expected 64 MiB image, got {size} bytes")
++
++    cluster_size = SECTOR_SIZE * SECTORS_PER_CLUSTER
++    fat_entries = [0x0FFFFFF8, 0xFFFFFFFF]
++
++    motd_data = b"MyVibeOS FAT32 demo volume."
++    readme_data = b"/bin is reserved for later user programs."
++
++    root_entries = []
++    bin_entries = []
++    etc_entries = []
++    tmp_entries = []
++    cluster_payloads = {}
++
++    root_cluster = allocate_chain(fat_entries, 1)
++    bin_cluster = allocate_chain(fat_entries, 1)
++    etc_cluster = allocate_chain(fat_entries, 1)
++    tmp_cluster = allocate_chain(fat_entries, 1)
++
++    root_entries.extend([
++        dirent('BIN', 0x10, bin_cluster, 0),
++        dirent('ETC', 0x10, etc_cluster, 0),
++        dirent('TMP', 0x10, tmp_cluster, 0),
++    ])
++    bin_entries.extend([
++        dot_entry('.', bin_cluster),
++        dot_entry('..', root_cluster),
++    ])
++    etc_entries.extend([
++        dot_entry('.', etc_cluster),
++        dot_entry('..', root_cluster),
++    ])
++    tmp_entries.extend([
++        dot_entry('.', tmp_cluster),
++        dot_entry('..', root_cluster),
++    ])
++
++    def add_file(dir_entries, short_name, data):
++        chunks = split_clusters(data, cluster_size)
++        first_cluster = allocate_chain(fat_entries, len(chunks))
++        for idx, chunk in enumerate(chunks):
++            cluster_payloads[first_cluster + idx] = chunk
++        dir_entries.append(dirent(short_name, 0x20, first_cluster, len(data)))
++
++    add_file(bin_entries, 'README.TXT', readme_data)
++    add_file(etc_entries, 'MOTD.TXT', motd_data)
++
++    for user_path in user_paths:
++        base = os.path.basename(user_path)
++        with open(user_path, 'rb') as fp:
++            data = fp.read()
++        add_file(bin_entries, base.upper(), data)
++
++    cluster_payloads[root_cluster] = build_directory(root_entries)
++    cluster_payloads[bin_cluster] = build_directory(bin_entries)
++    cluster_payloads[etc_cluster] = build_directory(etc_entries)
++    cluster_payloads[tmp_cluster] = build_directory(tmp_entries)
++
++    boot = bytearray(SECTOR_SIZE)
++    boot[0:3] = b'\xeb\x58\x90'
++    boot[3:11] = b'MYVIBEOS'
++    put_le16(boot, 11, SECTOR_SIZE)
++    boot[13] = SECTORS_PER_CLUSTER
++    put_le16(boot, 14, RESERVED_SECTORS)
++    boot[16] = FAT_COUNT
++    put_le16(boot, 17, 0)
++    put_le16(boot, 19, 0)
++    boot[21] = 0xF8
++    put_le16(boot, 22, 0)
++    put_le16(boot, 24, 63)
++    put_le16(boot, 26, 255)
++    put_le32(boot, 28, 0)
++    put_le32(boot, 32, TOTAL_SECTORS)
++    put_le32(boot, 36, SECTORS_PER_FAT)
++    put_le16(boot, 40, 0)
++    put_le16(boot, 42, 0)
++    put_le32(boot, 44, ROOT_CLUSTER)
++    put_le16(boot, 48, 1)
++    put_le16(boot, 50, 6)
++    boot[64] = 0x80
++    boot[66] = 0x29
++    put_le32(boot, 67, 0x20260408)
++    boot[71:82] = LABEL
++    boot[82:90] = b'FAT32   '
++    put_le16(boot, 510, 0xAA55)
++
++    fsinfo = bytearray(SECTOR_SIZE)
++    put_le32(fsinfo, 0, 0x41615252)
++    put_le32(fsinfo, 484, 0x61417272)
++    put_le32(fsinfo, 488, TOTAL_SECTORS - (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) - len(fat_entries))
++    put_le32(fsinfo, 492, len(fat_entries))
++    put_le16(fsinfo, 510, 0xAA55)
++
++    fat = bytearray(SECTORS_PER_FAT * SECTOR_SIZE)
++    for idx, value in enumerate(fat_entries):
++        put_le32(fat, idx * 4, value)
++
++    with open(image_path, 'r+b') as f:
++        f.seek(0)
++        f.write(b'\x00' * size)
++        write_sector(f, 0, bytes(boot))
++        write_sector(f, 1, bytes(fsinfo))
++        write_sector(f, 6, bytes(boot))
++        write_sector(f, 7, bytes(fsinfo))
++        for fat_index in range(FAT_COUNT):
++            f.seek((RESERVED_SECTORS + fat_index * SECTORS_PER_FAT) * SECTOR_SIZE)
++            f.write(fat)
++        for cluster, payload in cluster_payloads.items():
++            write_cluster(f, cluster, payload)
++
++
++if __name__ == '__main__':
++    main(sys.argv)
+diff --git a/kernel/fs/fat32.c b/kernel/fs/fat32.c
+index 0988973..3544e24 100644
+--- a/kernel/fs/fat32.c
++++ b/kernel/fs/fat32.c
+@@ -596,3 +596,155 @@ int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32
+   return fat_read_file_internal(path, buffer, capacity, out_size);
+ }
+ 
++
++struct fat_fsck_report {
++  uint32_t free_clusters;
++  uint32_t used_clusters;
++  uint32_t bad_clusters;
++  uint32_t reserved_clusters;
++  uint32_t end_markers;
++  uint32_t reachable_clusters;
++  uint32_t dir_count;
++  uint32_t file_count;
++  uint32_t warnings;
++  uint32_t errors;
++};
++
++static uint32_t fat_cluster_chain_length(uint32_t start_cluster, struct fat_fsck_report *report) {
++  uint32_t current = start_cluster;
++  uint32_t steps = 0;
++  int rc = MYV_EOK;
++
++  if (start_cluster < 2U) {
++    return 0;
++  }
++  while (current >= 2U && current < FAT_CLUSTER_END) {
++    ++steps;
++    if (steps > g_fat_info.cluster_count) {
++      ++report->errors;
++      return steps;
++    }
++    current = fat_next_cluster(current, &rc);
++    if (rc != MYV_EOK) {
++      ++report->errors;
++      return steps;
++    }
++  }
++  return steps;
++}
++
++static void fat_fsck_scan_dir(const char *path, unsigned depth, struct fat_fsck_report *report) {
++  struct fat_node_info entries[16];
++  size_t count = 0;
++  size_t i;
++  int rc;
++
++  if (depth > 3U) {
++    ++report->warnings;
++    return;
++  }
++  rc = fat_list_directory(path, entries, sizeof(entries) / sizeof(entries[0]), &count);
++  if (rc != MYV_EOK) {
++    ++report->errors;
++    return;
++  }
++
++  for (i = 0; i < count; ++i) {
++    if (entries[i].name[0] == '\0') {
++      ++report->errors;
++      continue;
++    }
++    if (entries[i].is_dir) {
++      ++report->dir_count;
++      report->reachable_clusters += fat_cluster_chain_length(entries[i].first_cluster, report);
++      fat_fsck_scan_dir(entries[i].path, depth + 1U, report);
++    } else {
++      ++report->file_count;
++      report->reachable_clusters += fat_cluster_chain_length(entries[i].first_cluster, report);
++    }
++  }
++}
++
++void fat_print_fsck(void) {
++  struct fat_fsck_report report;
++  uint32_t cluster;
++
++  memset(&report, 0, sizeof(report));
++
++  log_printf("fsck report (detect-only):\n");
++  if (!g_fat_info.mounted) {
++    log_printf("  status=not-mounted last_error=%lu (%s)\n",
++               (uint64_t)g_fat_info.last_error,
++               error_string(g_fat_info.last_error));
++    log_printf("  note: no auto-repair is provided in this stage\n");
++    return;
++  }
++
++  log_printf("  bpb: bytes_per_sector=%lu sectors_per_cluster=%lu reserved=%lu fats=%lu fat_size=%lu root_cluster=%lu total_sectors=%lu\n",
++             (uint64_t)g_fat_info.bytes_per_sector,
++             (uint64_t)g_fat_info.sectors_per_cluster,
++             (uint64_t)g_fat_info.reserved_sectors,
++             (uint64_t)g_fat_info.fat_count,
++             (uint64_t)g_fat_info.fat_size_sectors,
++             (uint64_t)g_fat_info.root_cluster,
++             (uint64_t)g_fat_info.total_sectors);
++  if (g_fat_info.bytes_per_sector != FAT_SECTOR_SIZE ||
++      g_fat_info.sectors_per_cluster == 0U ||
++      g_fat_info.root_cluster < 2U) {
++    ++report.errors;
++  }
++
++  for (cluster = 2U; cluster < g_fat_info.cluster_count + 2U; ++cluster) {
++    int fat_rc = MYV_EOK;
++    uint32_t next = fat_next_cluster(cluster, &fat_rc);
++    if (fat_rc != MYV_EOK) {
++      ++report.errors;
++      continue;
++    }
++    if (next == FAT_INVALID_CLUSTER) {
++      continue;
++    }
++    if (next == 0U) {
++      ++report.free_clusters;
++    } else if (next == 0x0ffffff7UL) {
++      ++report.bad_clusters;
++      ++report.warnings;
++    } else if (next >= FAT_CLUSTER_END) {
++      ++report.end_markers;
++      ++report.used_clusters;
++    } else if (next < 2U || next >= g_fat_info.cluster_count + 2U) {
++      ++report.errors;
++    } else {
++      ++report.used_clusters;
++    }
++  }
++
++  log_printf("  fat: readable=yes used=%lu free=%lu bad=%lu reserved=%lu end_markers=%lu\n",
++             (uint64_t)report.used_clusters,
++             (uint64_t)report.free_clusters,
++             (uint64_t)report.bad_clusters,
++             (uint64_t)report.reserved_clusters,
++             (uint64_t)report.end_markers);
++
++  if (fat_check_required_layout() != MYV_EOK) {
++    ++report.errors;
++  }
++  report.dir_count = 1;
++  report.reachable_clusters += fat_cluster_chain_length(g_fat_info.root_cluster, &report);
++  fat_fsck_scan_dir("/", 0U, &report);
++
++  log_printf("  directories: root_entries=%lu required_dirs(/bin,/etc,/tmp)=%s scanned_dirs=%lu scanned_files=%lu\n",
++             (uint64_t)g_fat_info.root_entries,
++             g_fat_info.required_layout_ok ? "ok" : "missing",
++             (uint64_t)report.dir_count,
++             (uint64_t)report.file_count);
++  log_printf("  cluster usage: reachable=%lu total_data_clusters=%lu\n",
++             (uint64_t)report.reachable_clusters,
++             (uint64_t)g_fat_info.cluster_count);
++  log_printf("  result: warnings=%lu errors=%lu\n",
++             (uint64_t)report.warnings,
++             (uint64_t)report.errors);
++  log_printf("  note: fsck is detect-only in stage 6.4; no automatic repair or write-back is performed\n");
++}
++
++
+diff --git a/kernel/include/fat32.h b/kernel/include/fat32.h
+index 4b983a6..95f3a17 100644
+--- a/kernel/include/fat32.h
++++ b/kernel/include/fat32.h
+@@ -34,10 +34,13 @@ struct fat_node_info {
+ };
+ 
+ void fat_init(void);
+-void fat_print_info(void);
++void fat_print_info(void);
++void fat_print_fsck(void);
+ const struct fat_info *fat_get_info(void);
+ int fat_lookup_path(const char *path, struct fat_node_info *out);
+ int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count);
+ int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size);
+ 
+ #endif
++
++
+diff --git a/kernel/include/proc.h b/kernel/include/proc.h
+index 7e02e0b..9da8572 100644
+--- a/kernel/include/proc.h
++++ b/kernel/include/proc.h
+@@ -73,6 +73,7 @@ void proc_print_model(void);
+ void proc_print_ps(void);
+ void proc_print_timer_queue(void);
+ int proc_run_loadtest(void);
++int proc_boot_user_shell(void);
+ int proc_handle_user_trap(struct trap_frame *frame);
+ int proc_handle_timer_interrupt(struct trap_frame *frame);
+ const struct process *proc_current(void);
+diff --git a/kernel/main.c b/kernel/main.c
+index 0334549..b0e87bc 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -18,7 +18,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage6.3 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage6.4 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+@@ -38,5 +38,10 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   MYV_ASSERT(CLOCK_TICK_INTERVAL == 1000000UL);
+   log_printf("\n");
+ 
++  if (proc_boot_user_shell() != 0) {
++    log_printf("user shell boot failed; falling back to kernel shell\n");
++  } else {
++    log_printf("user shell session ended; kernel shell remains available as fallback\n");
++  }
+   shell_run(hartid, fdt_addr);
+ }
+diff --git a/kernel/proc/proc.c b/kernel/proc/proc.c
+index f9d1c70..4f75e24 100644
+--- a/kernel/proc/proc.c
++++ b/kernel/proc/proc.c
+@@ -1,889 +1,1220 @@
+-#include "console.h"
+-#include "csr.h"
+-#include "debug.h"
+-#include "error.h"
+-#include "heap.h"
+-#include "log.h"
+-#include "mm.h"
+-#include "paging.h"
+-#include "proc.h"
+-#include "string.h"
+-#include "uapp.h"
+ 
+-#define PROC_KERNEL_STACK_SIZE (16UL * 1024UL)
+-#define PROC_SYSCALL_WRITE 1UL
+-#define PROC_SYSCALL_EXIT  2UL
+-#define PROC_SYSCALL_YIELD 3UL
+-#define PROC_SYSCALL_SLEEP 4UL
+-#define PROC_SYSCALL_FORK  5UL
+-#define PROC_SYSCALL_SEM_INIT 6UL
+-#define PROC_SYSCALL_SEM_WAIT 7UL
+-#define PROC_SYSCALL_SEM_POST 8UL
+-#define PROC_SYSCALL_PC_PRODUCE_RESERVE 9UL
+-#define PROC_SYSCALL_PC_BUFFER_PUT 10UL
+-#define PROC_SYSCALL_PC_BUFFER_GET 11UL
+-#define PROC_SYSCALL_PC_CONSUME_COMMIT 12UL
+-#define PROC_SYSCALL_PC_SHOULD_STOP 13UL
+-#define PROC_SYSCALL_PC_CLAIM_ROLE 14UL
+-#define ELF_PF_X 1UL
+-#define ELF_PF_R 4UL
+-#define PROC_WAIT_NONE 0UL
+-#define PROC_WAIT_SLEEP 1UL
+-#define PROC_WAIT_SEM_BASE 0x100UL
+-
+-extern void proc_enter_user(struct trap_frame *user_frame,
+-                            struct trap_frame *kernel_resume_frame,
+-                            uint64_t kernel_trap_stack_top);
+-
+-struct timer_wait_entry {
+-  struct process *proc;
+-  uint64_t wake_tick;
+-  int active;
+-};
+-
+-struct kernel_semaphore {
+-  int initialized;
+-  int value;
+-  int waiters[PROC_MAX_USER_TASKS];
+-  int waiter_count;
+-};
+-
+-struct pc_runtime {
+-  int next_role_claim;
+-  int buffer_full;
+-  int buffer_item;
+-  int shutdown;
+-  int total_target;
+-  int next_item;
+-  int consumed_total;
+-  int producer_count;
+-  int consumer_count;
+-};
+-
+-struct user_slot {
+-  struct process proc;
+-  struct trap_frame frame;
+-  int used;
+-  int slot_id;
+-  uint64_t wait_reason;
+-};
+-
+-struct loadtest_result {
+-  uint64_t entry;
+-  uint64_t user_stack_top;
+-  uint64_t user_stack_limit;
+-  uint64_t load_base;
+-  uint64_t load_end;
+-  uint64_t bytes_written;
+-  uint64_t yield_count;
+-  uint64_t timeslice_count;
+-  uint64_t scheduler_passes;
+-  uint64_t sleep_count;
+-  uint64_t wake_count;
+-  uint64_t fork_count;
+-  uint64_t semaphore_waits;
+-  uint64_t semaphore_wakes;
+-  int exit_code;
+-  int did_switch;
+-  int completed;
+-};
+-
+-enum proc_run_event {
+-  PROC_RUN_NONE = 0,
+-  PROC_RUN_YIELDED,
+-  PROC_RUN_TIMESLICE,
+-  PROC_RUN_BLOCKED,
+-  PROC_RUN_EXITED
+-};
+-
+-static struct process g_idle_proc;
+-static struct process g_boot_proc;
+-static struct proc_model_info g_proc_model;
+-static struct process *g_current;
+-static struct trap_frame g_kernel_resume_frame;
+-static struct timer_wait_entry g_timer_wait[PROC_MAX_USER_TASKS];
+-static struct kernel_semaphore g_sems[PROC_MAX_SEMAPHORES];
+-static struct user_slot g_users[PROC_MAX_USER_TASKS];
+-static struct pc_runtime g_pc_runtime;
+-static struct loadtest_result g_loadtest_result;
+-static enum proc_run_event g_run_event;
+-static int g_user_trap_active;
+-static int g_current_slot;
+-static int g_rr_cursor;
+-
+-static void proc_copy_name(char *dst, const char *src) {
+-  size_t i;
+-  for (i = 0; i + 1 < PROC_MAX_NAME && src[i] != '\0'; ++i) {
+-    dst[i] = src[i];
+-  }
+-  dst[i] = '\0';
+-}
+-
+-static const char *proc_state_name(enum proc_state state) {
+-  switch (state) {
+-    case PROC_UNUSED: return "unused";
+-    case PROC_EMBRYO: return "embryo";
+-    case PROC_READY: return "ready";
+-    case PROC_RUNNING: return "running";
+-    case PROC_BLOCKED: return "blocked";
+-    case PROC_ZOMBIE: return "zombie";
+-    default: return "unknown";
+-  }
+-}
+-
+-static const char *proc_role_name(const struct process *proc) {
+-  if ((proc->flags & PROC_FLAG_IDLE) != 0) {
+-    return "idle";
+-  }
+-  if ((proc->flags & PROC_FLAG_USER) != 0) {
+-    return "user";
+-  }
+-  return "kernel";
+-}
+-
+-static void proc_set_current(struct process *proc, enum proc_state state) {
+-  g_current = proc;
+-  proc->state = state;
+-  g_proc_model.current_pid = proc->pid;
+-  g_proc_model.current_state = proc->state;
+-}
+-
+-static void proc_user_access_begin(void) {
+-  csr_set_sstatus_bits(SSTATUS_SUM);
+-}
+-
+-static void proc_user_access_end(void) {
+-  csr_clear_sstatus_bits(SSTATUS_SUM);
+-}
+-
+-static int proc_map_user_page(uint64_t va, uint64_t flags) {
+-  uint64_t page = page_alloc();
+-  int rc;
+-
+-  if (page == 0) {
+-    return MYV_ESTATE;
+-  }
+-  rc = paging_map_kernel_page(va, page, flags | PAGING_PAGE_USER);
+-  if (rc == MYV_EEXIST) {
+-    (void)page_free(page);
+-    return MYV_EOK;
+-  }
+-  if (rc != MYV_EOK) {
+-    (void)page_free(page);
+-    return rc;
+-  }
+-  return MYV_EOK;
+-}
+-
+-static int proc_map_user_range(uint64_t start, uint64_t end, uint64_t flags) {
+-  uint64_t va;
+-  uint64_t aligned_end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+-
+-  for (va = start & ~(PAGE_SIZE - 1); va < aligned_end; va += PAGE_SIZE) {
+-    int rc = proc_map_user_page(va, flags);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-  }
+-  return MYV_EOK;
+-}
+-
+-static uint64_t proc_elf_segment_flags(const struct elf64_phdr *phdr) {
+-  uint64_t flags = PAGING_PAGE_WRITE;
+-  if ((phdr->p_flags & ELF_PF_R) != 0) {
+-    flags |= PAGING_PAGE_READ;
+-  }
+-  if ((phdr->p_flags & ELF_PF_X) != 0) {
+-    flags |= PAGING_PAGE_EXEC;
+-  }
+-  return flags;
+-}
+-
+-static int proc_validate_uapp(const struct uapp_blob *blob) {
+-  if (blob->size < sizeof(struct elf64_ehdr)) {
+-    return 0;
+-  }
+-  return blob->ehdr->e_ident[0] == 0x7f &&
+-         blob->ehdr->e_ident[1] == 'E' &&
+-         blob->ehdr->e_ident[2] == 'L' &&
+-         blob->ehdr->e_ident[3] == 'F';
+-}
+-
+-static void proc_print_one(const struct process *proc) {
+-  log_printf("  pid=%lu role=%s name=%s state=%s flags=0x%lx satp_root=0x%lx\n",
+-             proc->pid,
+-             proc_role_name(proc),
+-             proc->name[0] != '\0' ? proc->name : "(empty)",
+-             proc_state_name(proc->state),
+-             proc->flags,
+-             proc->page_table_root);
+-}
+-
+-static uint64_t proc_stack_top_for_slot(int slot) {
+-  return PROC_MODEL_USER_STACK_TOP - (uint64_t)slot * PROC_MODEL_USER_STACK_SIZE;
+-}
+-
+-static uint64_t proc_stack_limit_for_slot(int slot) {
+-  return proc_stack_top_for_slot(slot) - PROC_MODEL_USER_STACK_SIZE;
+-}
+-
+-static int proc_alloc_slot(void) {
+-  int i;
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    if (!g_users[i].used) {
+-      g_users[i].used = 1;
+-      g_users[i].slot_id = i;
+-      g_users[i].wait_reason = PROC_WAIT_NONE;
+-      memset(&g_users[i].frame, 0, sizeof(g_users[i].frame));
+-      memset(&g_users[i].proc, 0, sizeof(g_users[i].proc));
+-      return i;
+-    }
+-  }
+-  return -1;
++#include "console.h"
++#include "csr.h"
++#include "debug.h"
++#include "error.h"
++#include "fat32.h"
++#include "heap.h"
++#include "log.h"
++#include "mm.h"
++#include "paging.h"
++#include "proc.h"
++#include "sbi.h"
++#include "string.h"
++#include "uapp.h"
++#include "vfs.h"
++
++#define PROC_KERNEL_STACK_SIZE (16UL * 1024UL)
++#define PROC_PATH_CAP 32
++#define PROC_READ_CAP (32UL * 1024UL)
++
++#define PROC_SYSCALL_WRITE 1UL
++#define PROC_SYSCALL_EXIT  2UL
++#define PROC_SYSCALL_YIELD 3UL
++#define PROC_SYSCALL_SLEEP 4UL
++#define PROC_SYSCALL_FORK  5UL
++#define PROC_SYSCALL_SEM_INIT 6UL
++#define PROC_SYSCALL_SEM_WAIT 7UL
++#define PROC_SYSCALL_SEM_POST 8UL
++#define PROC_SYSCALL_PC_PRODUCE_RESERVE 9UL
++#define PROC_SYSCALL_PC_BUFFER_PUT 10UL
++#define PROC_SYSCALL_PC_BUFFER_GET 11UL
++#define PROC_SYSCALL_PC_CONSUME_COMMIT 12UL
++#define PROC_SYSCALL_PC_SHOULD_STOP 13UL
++#define PROC_SYSCALL_PC_CLAIM_ROLE 14UL
++#define PROC_SYSCALL_GETC 15UL
++#define PROC_SYSCALL_LS 16UL
++#define PROC_SYSCALL_CAT 17UL
++#define PROC_SYSCALL_RUN 18UL
++#define PROC_SYSCALL_FSCK 19UL
++#define PROC_SYSCALL_SHUTDOWN 20UL
++
++#define ELF_PF_X 1UL
++#define ELF_PF_R 4UL
++#define PROC_WAIT_NONE 0UL
++#define PROC_WAIT_SLEEP 1UL
++#define PROC_WAIT_SEM_BASE 0x100UL
++
++extern void proc_enter_user(struct trap_frame *user_frame,
++                            struct trap_frame *kernel_resume_frame,
++                            uint64_t kernel_trap_stack_top);
++
++struct timer_wait_entry {
++  struct process *proc;
++  uint64_t wake_tick;
++  int active;
++};
++
++struct kernel_semaphore {
++  int initialized;
++  int value;
++  int waiters[PROC_MAX_USER_TASKS];
++  int waiter_count;
++};
++
++struct pc_runtime {
++  int next_role_claim;
++  int buffer_full;
++  int buffer_item;
++  int shutdown;
++  int total_target;
++  int next_item;
++  int consumed_total;
++  int producer_count;
++  int consumer_count;
++};
++
++struct user_slot {
++  struct process proc;
++  struct trap_frame frame;
++  int used;
++  int slot_id;
++  uint64_t wait_reason;
++};
++
++struct loadtest_result {
++  uint64_t entry;
++  uint64_t user_stack_top;
++  uint64_t user_stack_limit;
++  uint64_t load_base;
++  uint64_t load_end;
++  uint64_t bytes_written;
++  uint64_t yield_count;
++  uint64_t timeslice_count;
++  uint64_t scheduler_passes;
++  uint64_t sleep_count;
++  uint64_t wake_count;
++  uint64_t fork_count;
++  uint64_t semaphore_waits;
++  uint64_t semaphore_wakes;
++  int exit_code;
++  int did_switch;
++  int completed;
++};
++
++enum proc_run_event {
++  PROC_RUN_NONE = 0,
++  PROC_RUN_YIELDED,
++  PROC_RUN_TIMESLICE,
++  PROC_RUN_BLOCKED,
++  PROC_RUN_EXITED
++};
++
++static struct process g_idle_proc;
++static struct process g_boot_proc;
++static struct proc_model_info g_proc_model;
++static struct process *g_current;
++static struct trap_frame g_kernel_resume_frame;
++static struct timer_wait_entry g_timer_wait[PROC_MAX_USER_TASKS];
++static struct kernel_semaphore g_sems[PROC_MAX_SEMAPHORES];
++static struct user_slot g_users[PROC_MAX_USER_TASKS];
++static struct pc_runtime g_pc_runtime;
++static struct loadtest_result g_loadtest_result;
++static enum proc_run_event g_run_event;
++static int g_user_trap_active;
++static int g_current_slot;
++static int g_rr_cursor;
++static int g_user_shell_session;
++static char g_pending_user_path[PROC_PATH_CAP];
++static int g_have_pending_user_path;
++
++static void proc_copy_name(char *dst, const char *src) {
++  size_t i;
++  for (i = 0; i + 1 < PROC_MAX_NAME && src[i] != '\0'; ++i) {
++    dst[i] = src[i];
++  }
++  dst[i] = '\0';
++}
++
++static void proc_copy_path(char *dst, size_t cap, const char *src) {
++  size_t i = 0;
++  while (i + 1 < cap && src[i] != '\0') {
++    dst[i] = src[i];
++    ++i;
++  }
++  if (cap != 0) {
++    dst[i] = '\0';
++  }
++}
++
++static const char *proc_basename(const char *path) {
++  const char *name = path;
++  while (*path != '\0') {
++    if (*path == '/') {
++      name = path + 1;
++    }
++    ++path;
++  }
++  return *name == '\0' ? "/" : name;
++}
++
++static const char *proc_state_name(enum proc_state state) {
++  switch (state) {
++    case PROC_UNUSED: return "unused";
++    case PROC_EMBRYO: return "embryo";
++    case PROC_READY: return "ready";
++    case PROC_RUNNING: return "running";
++    case PROC_BLOCKED: return "blocked";
++    case PROC_ZOMBIE: return "zombie";
++    default: return "unknown";
++  }
++}
++
++static const char *proc_role_name(const struct process *proc) {
++  if ((proc->flags & PROC_FLAG_IDLE) != 0) {
++    return "idle";
++  }
++  if ((proc->flags & PROC_FLAG_USER) != 0) {
++    return "user";
++  }
++  return "kernel";
++}
++
++static void proc_set_current(struct process *proc, enum proc_state state) {
++  g_current = proc;
++  proc->state = state;
++  g_proc_model.current_pid = proc->pid;
++  g_proc_model.current_state = proc->state;
++}
++
++static void proc_user_access_begin(void) {
++  csr_set_sstatus_bits(SSTATUS_SUM);
++}
++
++static void proc_user_access_end(void) {
++  csr_clear_sstatus_bits(SSTATUS_SUM);
++}
++
++static int proc_map_user_page(uint64_t va, uint64_t flags) {
++  uint64_t page = page_alloc();
++  int rc;
++
++  if (page == 0) {
++    return MYV_ESTATE;
++  }
++  rc = paging_map_kernel_page(va, page, flags | PAGING_PAGE_USER);
++  if (rc == MYV_EEXIST) {
++    (void)page_free(page);
++    return MYV_EOK;
++  }
++  if (rc != MYV_EOK) {
++    (void)page_free(page);
++    return rc;
++  }
++  return MYV_EOK;
++}
++
++static int proc_map_user_range(uint64_t start, uint64_t end, uint64_t flags) {
++  uint64_t va;
++  uint64_t aligned_end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
++
++  for (va = start & ~(PAGE_SIZE - 1); va < aligned_end; va += PAGE_SIZE) {
++    int rc = proc_map_user_page(va, flags);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++  return MYV_EOK;
++}
++
++static uint64_t proc_elf_segment_flags(const struct elf64_phdr *phdr) {
++  uint64_t flags = PAGING_PAGE_WRITE;
++  if ((phdr->p_flags & ELF_PF_R) != 0) {
++    flags |= PAGING_PAGE_READ;
++  }
++  if ((phdr->p_flags & ELF_PF_X) != 0) {
++    flags |= PAGING_PAGE_EXEC;
++  }
++  return flags;
++}
++
++static int proc_validate_elf(const uint8_t *data, uint64_t size) {
++  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)data;
++
++  if (size < sizeof(struct elf64_ehdr)) {
++    return 0;
++  }
++  return ehdr->e_ident[0] == 0x7f &&
++         ehdr->e_ident[1] == 'E' &&
++         ehdr->e_ident[2] == 'L' &&
++         ehdr->e_ident[3] == 'F';
++}
++
++static uint64_t proc_stack_top_for_slot(int slot) {
++  return PROC_MODEL_USER_STACK_TOP - (uint64_t)slot * PROC_MODEL_USER_STACK_SIZE;
++}
++
++static uint64_t proc_stack_limit_for_slot(int slot) {
++  return proc_stack_top_for_slot(slot) - PROC_MODEL_USER_STACK_SIZE;
++}
++
++static int proc_alloc_slot(void) {
++  int i;
++  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
++    if (!g_users[i].used) {
++      g_users[i].used = 1;
++      g_users[i].slot_id = i;
++      g_users[i].wait_reason = PROC_WAIT_NONE;
++      memset(&g_users[i].frame, 0, sizeof(g_users[i].frame));
++      memset(&g_users[i].proc, 0, sizeof(g_users[i].proc));
++      return i;
++    }
++  }
++  return -1;
++}
++
++static void proc_reset_user_world(void) {
++  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
++  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
++  memset(g_users, 0, sizeof(g_users));
++  memset(g_timer_wait, 0, sizeof(g_timer_wait));
++  memset(g_sems, 0, sizeof(g_sems));
++  g_current_slot = -1;
++  g_rr_cursor = 0;
+ }
+-
+-static int proc_any_user_alive(void) {
+-  int i;
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    if (g_users[i].used && g_users[i].proc.state != PROC_ZOMBIE) {
+-      return 1;
+-    }
+-  }
+-  return 0;
++static int proc_any_user_alive(void) {
++  int i;
++  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
++    if (g_users[i].used && g_users[i].proc.state != PROC_ZOMBIE) {
++      return 1;
++    }
++  }
++  return 0;
++}
++
++static int proc_find_next_ready_slot(void) {
++  int step;
++  for (step = 1; step <= PROC_MAX_USER_TASKS; ++step) {
++    int idx = (g_rr_cursor + step) % PROC_MAX_USER_TASKS;
++    if (g_users[idx].used && g_users[idx].proc.state == PROC_READY) {
++      g_rr_cursor = idx;
++      return idx;
++    }
++  }
++  return -1;
++}
++
++static void proc_timer_queue_insert(int slot, uint64_t sleep_ticks) {
++  g_timer_wait[slot].proc = &g_users[slot].proc;
++  g_timer_wait[slot].wake_tick = clock_tick_count() + sleep_ticks;
++  g_timer_wait[slot].active = 1;
++}
++
++static void proc_timer_queue_wake_ready(void) {
++  int i;
++  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
++    if (!g_timer_wait[i].active) {
++      continue;
++    }
++    if (clock_tick_count() < g_timer_wait[i].wake_tick) {
++      continue;
++    }
++    g_timer_wait[i].active = 0;
++    if (g_users[i].used && g_users[i].proc.state == PROC_BLOCKED && g_users[i].wait_reason == PROC_WAIT_SLEEP) {
++      g_users[i].wait_reason = PROC_WAIT_NONE;
++      g_users[i].proc.state = PROC_READY;
++      g_loadtest_result.wake_count += 1;
++    }
++  }
++}
++
++static void proc_sem_wake_one(int sem_id) {
++  struct kernel_semaphore *sem = &g_sems[sem_id];
++  int slot;
++  int i;
++
++  if (sem->waiter_count == 0) {
++    sem->value += 1;
++    return;
++  }
++
++  slot = sem->waiters[0];
++  for (i = 1; i < sem->waiter_count; ++i) {
++    sem->waiters[i - 1] = sem->waiters[i];
++  }
++  sem->waiter_count -= 1;
++  if (slot >= 0 && slot < PROC_MAX_USER_TASKS && g_users[slot].used) {
++    g_users[slot].wait_reason = PROC_WAIT_NONE;
++    g_users[slot].proc.state = PROC_READY;
++    g_loadtest_result.semaphore_wakes += 1;
++  }
++}
++
++static void proc_pc_shutdown_release(void) {
++  while (g_sems[0].waiter_count > 0) {
++    proc_sem_wake_one(0);
++  }
++  while (g_sems[1].waiter_count > 0) {
++    proc_sem_wake_one(1);
++  }
++  while (g_sems[2].waiter_count > 0) {
++    proc_sem_wake_one(2);
++  }
++}
++
++static void proc_copy_and_relocate_stack(int parent_slot, int child_slot, struct trap_frame *child_frame) {
++  uint64_t parent_lo = g_users[parent_slot].proc.image.user_stack_limit;
++  uint64_t parent_hi = g_users[parent_slot].proc.image.user_stack_top;
++  uint64_t child_lo = g_users[child_slot].proc.image.user_stack_limit;
++  uint64_t delta = child_lo - parent_lo;
++  uint64_t *src = (uint64_t *)(uintptr_t)parent_lo;
++  uint64_t *dst = (uint64_t *)(uintptr_t)child_lo;
++  size_t words = (size_t)(PROC_MODEL_USER_STACK_SIZE / sizeof(uint64_t));
++  size_t i;
++  int reg;
++
++  proc_user_access_begin();
++  memcpy((void *)(uintptr_t)child_lo, (const void *)(uintptr_t)parent_lo, (size_t)PROC_MODEL_USER_STACK_SIZE);
++  for (i = 0; i < words; ++i) {
++    uint64_t value = src[i];
++    if (value >= parent_lo && value < parent_hi) {
++      dst[i] = value + delta;
++    }
++  }
++  proc_user_access_end();
++
++  for (reg = 0; reg < 32; ++reg) {
++    uint64_t value = child_frame->gpr[reg];
++    if (value >= parent_lo && value < parent_hi) {
++      child_frame->gpr[reg] = value + delta;
++    }
++  }
++}
++
++static int proc_copy_user_string(uint64_t user_ptr, char *dst, size_t cap) {
++  size_t i;
++  const char *src = (const char *)(uintptr_t)user_ptr;
++
++  if (user_ptr == 0 || dst == 0 || cap == 0) {
++    return MYV_EINVAL;
++  }
++  proc_user_access_begin();
++  for (i = 0; i + 1 < cap; ++i) {
++    dst[i] = src[i];
++    if (dst[i] == '\0') {
++      proc_user_access_end();
++      return MYV_EOK;
++    }
++  }
++  dst[cap - 1] = '\0';
++  proc_user_access_end();
++  return MYV_ERANGE;
++}
++
++static int proc_set_pending_path(const char *path) {
++  if (path == 0 || path[0] == '\0') {
++    return MYV_EINVAL;
++  }
++  proc_copy_path(g_pending_user_path, sizeof(g_pending_user_path), path);
++  g_have_pending_user_path = 1;
++  return MYV_EOK;
++}
++
++static int proc_normalize_run_path(const char *src, char *dst, size_t cap) {
++  size_t len = 0;
++  size_t i = 0;
++  int has_dot = 0;
++
++  if (src == 0 || src[0] == '\0' || cap == 0) {
++    return MYV_EINVAL;
++  }
++  if (src[0] != '/') {
++    const char *prefix = "/bin/";
++    while (prefix[len] != '\0' && len + 1 < cap) {
++      dst[len] = prefix[len];
++      ++len;
++    }
++  }
++  while (src[i] != '\0' && len + 1 < cap) {
++    if (src[i] == '.') {
++      has_dot = 1;
++    }
++    dst[len++] = src[i++];
++  }
++  if (src[i] != '\0') {
++    return MYV_ERANGE;
++  }
++  if (!has_dot) {
++    const char *suffix = ".elf";
++    size_t j = 0;
++    while (suffix[j] != '\0' && len + 1 < cap) {
++      dst[len++] = suffix[j++];
++    }
++    if (suffix[j] != '\0') {
++      return MYV_ERANGE;
++    }
++  }
++  dst[len] = '\0';
++  return MYV_EOK;
++}
++
++static int proc_read_vfs_file(const char *path, uint8_t **out_data, uint64_t *out_size) {
++  struct vnode node;
++  const struct mount *mount = vfs_root_mount();
++  uint8_t *buffer;
++  uint32_t size = 0;
++  int rc;
++
++  if (mount == 0 || !mount->mounted || mount->ops == 0) {
++    return MYV_ENODEV;
++  }
++  rc = mount->ops->lookup(path, &node);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  if (node.type != VFS_NODE_FILE || node.size == 0 || node.size > PROC_READ_CAP) {
++    return MYV_ESTATE;
++  }
++
++  buffer = (uint8_t *)(uintptr_t)kmalloc((size_t)node.size + 1U);
++  if (buffer == 0) {
++    return MYV_ESTATE;
++  }
++  rc = mount->ops->read(path, (char *)(void *)buffer, node.size + 1U, &size);
++  if (rc != MYV_EOK) {
++    kfree((void *)(uintptr_t)buffer);
++    return rc;
++  }
++  *out_data = buffer;
++  *out_size = size;
++  return MYV_EOK;
++}
++
++static int proc_create_task_from_blob(const char *display_name, const uint8_t *data, uint64_t size) {
++  const struct elf64_ehdr *ehdr = (const struct elf64_ehdr *)(const void *)data;
++  const struct elf64_phdr *phdrs;
++  uint64_t load_lo = ~0UL;
++  uint64_t load_hi = 0;
++  uint64_t i;
++  int slot;
++  uint64_t kernel_stack_base;
++
++  if (!proc_validate_elf(data, size)) {
++    return MYV_EINVAL;
++  }
++  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(struct elf64_phdr) > size) {
++    return MYV_EINVAL;
++  }
++
++  slot = proc_alloc_slot();
++  if (slot < 0) {
++    return MYV_ESTATE;
++  }
++  kernel_stack_base = (uint64_t)(uintptr_t)kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
++  if (kernel_stack_base == 0) {
++    return MYV_ESTATE;
++  }
++
++  phdrs = (const struct elf64_phdr *)(const void *)(data + ehdr->e_phoff);
++  for (i = 0; i < (uint64_t)ehdr->e_phnum; ++i) {
++    const struct elf64_phdr *ph = &phdrs[i];
++    uint64_t seg_start;
++    uint64_t seg_end;
++    int rc;
++
++    if (ph->p_type != UAPP_ELF_PT_LOAD || ph->p_memsz == 0) {
++      continue;
++    }
++    if (ph->p_offset + ph->p_filesz > size) {
++      return MYV_EINVAL;
++    }
++
++    seg_start = ph->p_vaddr;
++    seg_end = ph->p_vaddr + ph->p_memsz;
++    rc = proc_map_user_range(seg_start, seg_end, proc_elf_segment_flags(ph));
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++
++    proc_user_access_begin();
++    memset((void *)(uintptr_t)ph->p_vaddr, 0, (size_t)ph->p_memsz);
++    memcpy((void *)(uintptr_t)ph->p_vaddr,
++           (const void *)(uintptr_t)(data + ph->p_offset),
++           (size_t)ph->p_filesz);
++    proc_user_access_end();
++
++    if (seg_start < load_lo) {
++      load_lo = seg_start;
++    }
++    if (seg_end > load_hi) {
++      load_hi = seg_end;
++    }
++  }
++
++  if (load_hi <= load_lo) {
++    return MYV_EINVAL;
++  }
++
++  g_users[slot].proc.pid = g_proc_model.next_pid++;
++  g_users[slot].proc.state = PROC_READY;
++  proc_copy_name(g_users[slot].proc.name, display_name);
++  g_users[slot].proc.page_table_root = paging_get_info()->root_pt_pa;
++  g_users[slot].proc.kernel_stack_base = kernel_stack_base;
++  g_users[slot].proc.kernel_stack_top = kernel_stack_base + PROC_KERNEL_STACK_SIZE;
++  g_users[slot].proc.seed.kernel_sp_top = g_users[slot].proc.kernel_stack_top;
++  g_users[slot].proc.image.user_stack_top = proc_stack_top_for_slot(slot);
++  g_users[slot].proc.image.user_stack_limit = proc_stack_limit_for_slot(slot);
++  g_users[slot].proc.image.load_base = load_lo;
++  g_users[slot].proc.image.image_bytes = load_hi - load_lo;
++  g_users[slot].proc.image.has_user_image = 1;
++  g_users[slot].proc.flags = PROC_FLAG_USER;
++
++  if (proc_map_user_range(g_users[slot].proc.image.user_stack_limit,
++                          g_users[slot].proc.image.user_stack_top,
++                          PAGING_PAGE_READ | PAGING_PAGE_WRITE) != MYV_EOK) {
++    return MYV_ESTATE;
++  }
++
++  proc_user_access_begin();
++  memset((void *)(uintptr_t)g_users[slot].proc.image.user_stack_limit,
++         0,
++         (size_t)PROC_MODEL_USER_STACK_SIZE);
++  proc_user_access_end();
++
++  memset(&g_users[slot].frame, 0, sizeof(g_users[slot].frame));
++  g_users[slot].frame.gpr[2] = g_users[slot].proc.image.user_stack_top;
++  g_users[slot].frame.sepc = ehdr->e_entry;
++  g_users[slot].frame.sstatus = (csr_read_sstatus() | SSTATUS_SPIE) & ~SSTATUS_SPP;
++  g_users[slot].proc.seed.entry_pc = ehdr->e_entry;
++  g_users[slot].proc.seed.user_sp_top = g_users[slot].proc.image.user_stack_top;
++
++  g_loadtest_result.entry = ehdr->e_entry;
++  g_loadtest_result.user_stack_top = g_users[slot].proc.image.user_stack_top;
++  g_loadtest_result.user_stack_limit = g_users[slot].proc.image.user_stack_limit;
++  g_loadtest_result.load_base = load_lo;
++  g_loadtest_result.load_end = load_hi;
++  return slot;
++}
++
++static int proc_create_task_from_path(const char *path) {
++  uint8_t *data = 0;
++  uint64_t size = 0;
++  int slot;
++  int rc = proc_read_vfs_file(path, &data, &size);
++
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  slot = proc_create_task_from_blob(proc_basename(path), data, size);
++  kfree((void *)(uintptr_t)data);
++  return slot;
++}
++
++static void proc_print_one(const struct process *proc) {
++  log_printf("  pid=%lu role=%s name=%s state=%s flags=0x%lx satp_root=0x%lx\n",
++             proc->pid,
++             proc_role_name(proc),
++             proc->name[0] != '\0' ? proc->name : "(empty)",
++             proc_state_name(proc->state),
++             proc->flags,
++             proc->page_table_root);
++}
++
++static void proc_schedule_until_quiescent(void) {
++  while (proc_any_user_alive()) {
++    int next;
++
++    proc_timer_queue_wake_ready();
++    next = proc_find_next_ready_slot();
++    if (next >= 0) {
++      g_current_slot = next;
++      proc_set_current(&g_users[next].proc, PROC_RUNNING);
++      g_run_event = PROC_RUN_NONE;
++      ++g_loadtest_result.scheduler_passes;
++      proc_enter_user(&g_users[next].frame, &g_kernel_resume_frame, g_users[next].proc.kernel_stack_top);
++      if (g_users[next].proc.state == PROC_RUNNING) {
++        g_users[next].proc.state = PROC_READY;
++      }
++      continue;
++    }
++
++    proc_set_current(&g_idle_proc, PROC_RUNNING);
++    csr_set_sstatus_bits(SSTATUS_SIE);
++    __asm__ volatile("wfi");
++    if (g_idle_proc.state == PROC_RUNNING) {
++      g_idle_proc.state = PROC_READY;
++    }
++  }
++}
++
++static int proc_run_path_once(const char *path, int verbose) {
++  int slot;
++
++  proc_reset_user_world();
++  slot = proc_create_task_from_path(path);
++  if (slot < 0) {
++    if (verbose) {
++      log_printf("loader: failed to open %s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)(-slot), error_string(slot));
++    }
++    return slot;
++  }
++
++  g_boot_proc.state = PROC_BLOCKED;
++  g_user_trap_active = 1;
++  g_proc_model.has_real_user_process = 1;
++
++  if (verbose) {
++    log_printf("loader: path=%s entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
++               path,
++               g_loadtest_result.entry,
++               g_loadtest_result.user_stack_limit,
++               g_loadtest_result.user_stack_top,
++               g_loadtest_result.load_base,
++               g_loadtest_result.load_end);
++  }
++
++  proc_schedule_until_quiescent();
++
++  g_user_trap_active = 0;
++  proc_set_current(&g_boot_proc, PROC_RUNNING);
++  g_loadtest_result.completed = 1;
++
++  if (verbose) {
++    log_printf("loader: path=%s exit_code=%lu bytes_written=%lu schedules=%lu forks=%lu yields=%lu sleeps=%lu timeslices=%lu\n",
++               path,
++               g_loadtest_result.exit_code,
++               g_loadtest_result.bytes_written,
++               g_loadtest_result.scheduler_passes,
++               g_loadtest_result.fork_count,
++               g_loadtest_result.yield_count,
++               g_loadtest_result.sleep_count,
++               g_loadtest_result.timeslice_count);
++  }
++  return MYV_EOK;
++}
++
++void proc_init(void) {
++  void *idle_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
++  void *kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
++
++  memset(&g_idle_proc, 0, sizeof(g_idle_proc));
++  memset(&g_boot_proc, 0, sizeof(g_boot_proc));
++  memset(&g_proc_model, 0, sizeof(g_proc_model));
++  memset(&g_kernel_resume_frame, 0, sizeof(g_kernel_resume_frame));
++  proc_reset_user_world();
++  g_pending_user_path[0] = '\0';
++  g_have_pending_user_path = 0;
++  g_user_shell_session = 0;
++  g_run_event = PROC_RUN_NONE;
++
++  g_idle_proc.pid = PROC_PID_IDLE;
++  g_idle_proc.state = PROC_READY;
++  proc_copy_name(g_idle_proc.name, "idle");
++  g_idle_proc.page_table_root = paging_get_info()->root_pt_pa;
++  g_idle_proc.kernel_stack_base = (uint64_t)(uintptr_t)idle_stack;
++  g_idle_proc.kernel_stack_top = g_idle_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
++  g_idle_proc.seed.kernel_sp_top = g_idle_proc.kernel_stack_top;
++  g_idle_proc.flags = PROC_FLAG_IDLE | PROC_FLAG_KERNEL;
++
++  g_boot_proc.pid = PROC_PID_MIN;
++  g_boot_proc.state = PROC_RUNNING;
++  proc_copy_name(g_boot_proc.name, "kinit");
++  g_boot_proc.page_table_root = paging_get_info()->root_pt_pa;
++  g_boot_proc.kernel_stack_base = (uint64_t)(uintptr_t)kernel_stack;
++  g_boot_proc.kernel_stack_top = g_boot_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
++  g_boot_proc.seed.kernel_sp_top = g_boot_proc.kernel_stack_top;
++  g_boot_proc.flags = PROC_FLAG_KERNEL;
++
++  proc_set_current(&g_boot_proc, PROC_RUNNING);
++  g_proc_model.next_pid = PROC_PID_MIN + 1;
++  g_proc_model.current_pid = g_boot_proc.pid;
++  g_proc_model.init_pid = g_boot_proc.pid;
++  g_proc_model.idle_pid = g_idle_proc.pid;
++  g_proc_model.current_state = g_boot_proc.state;
++  g_proc_model.has_real_user_process = 0;
++
++  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu fs-loader=yes user-shell-default=/bin/ush.elf\n",
++             g_boot_proc.pid,
++             g_boot_proc.name,
++             g_idle_proc.pid);
+ }
+-
+-static int proc_find_next_ready_slot(void) {
+-  int step;
+-  for (step = 1; step <= PROC_MAX_USER_TASKS; ++step) {
+-    int idx = (g_rr_cursor + step) % PROC_MAX_USER_TASKS;
+-    if (g_users[idx].used && g_users[idx].proc.state == PROC_READY) {
+-      g_rr_cursor = idx;
+-      return idx;
+-    }
+-  }
+-  return -1;
++void proc_print_model(void) {
++  log_printf("process model:\n");
++  log_printf("  boot path: blk -> fat32 -> vfs -> fs loader -> /bin/ush.elf user shell\n");
++  log_printf("  shell model: builtins ls/cat/run/fsck/halt; kernel shell remains fallback-only\n");
++  log_printf("  exec path: programs are loaded from FAT32 /bin files instead of the embedded ELF path\n");
++  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
++             g_current->pid, g_current->name, proc_state_name(g_current->state));
++}
++
++void proc_print_ps(void) {
++  int i;
++  log_printf("process table:\n");
++  proc_print_one(&g_idle_proc);
++  proc_print_one(&g_boot_proc);
++  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
++    if (g_users[i].used) {
++      proc_print_one(&g_users[i].proc);
++    }
++  }
++  log_printf("  current pid=%lu next_pid=%lu pending_user_path=%s\n",
++             g_proc_model.current_pid,
++             g_proc_model.next_pid,
++             g_have_pending_user_path ? g_pending_user_path : "(none)");
++}
++
++void proc_print_timer_queue(void) {
++  int i;
++  int any = 0;
++  log_printf("timer queue:\n");
++  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
++    if (!g_timer_wait[i].active || g_timer_wait[i].proc == 0) {
++      continue;
++    }
++    any = 1;
++    log_printf("  pid=%lu name=%s state=%s remaining_ticks=%lu wake_tick=%lu reason=sleep\n",
++               g_timer_wait[i].proc->pid,
++               g_timer_wait[i].proc->name,
++               proc_state_name(g_timer_wait[i].proc->state),
++               g_timer_wait[i].wake_tick > clock_tick_count() ? g_timer_wait[i].wake_tick - clock_tick_count() : 0,
++               g_timer_wait[i].wake_tick);
++  }
++  if (!any) {
++    log_printf("  empty\n");
++  }
++}
++
++int proc_run_loadtest(void) {
++  int rc = proc_run_path_once("/bin/pcdemo.elf", 1);
++  if (rc == MYV_EOK) {
++    log_printf("loadtest: filesystem loader summary produced=%lu consumed=%lu forks=%lu sem_waits=%lu sem_wakes=%lu buffer_capacity=1 switched=%s\n",
++               (uint64_t)g_pc_runtime.next_item,
++               (uint64_t)g_pc_runtime.consumed_total,
++               g_loadtest_result.fork_count,
++               g_loadtest_result.semaphore_waits,
++               g_loadtest_result.semaphore_wakes,
++               g_loadtest_result.did_switch ? "yes" : "no");
++  }
++  return rc;
++}
++
++int proc_boot_user_shell(void) {
++  int rc = MYV_EOK;
++
++  if (vfs_root_mount() == 0 || !vfs_root_mount()->mounted) {
++    return MYV_ENODEV;
++  }
++
++  g_user_shell_session = 1;
++  g_have_pending_user_path = 0;
++  proc_set_pending_path("/bin/ush.elf");
++
++  while (g_have_pending_user_path) {
++    char launch_path[PROC_PATH_CAP];
++    int launching_shell;
++
++    proc_copy_path(launch_path, sizeof(launch_path), g_pending_user_path);
++    g_pending_user_path[0] = '\0';
++    g_have_pending_user_path = 0;
++    launching_shell = strcmp(launch_path, "/bin/ush.elf") == 0;
++
++    rc = proc_run_path_once(launch_path, 1);
++    if (rc != MYV_EOK) {
++      if (!launching_shell) {
++        log_printf("user session: falling back to /bin/ush.elf after run failure\n");
++        (void)proc_set_pending_path("/bin/ush.elf");
++        continue;
++      }
++      break;
++    }
++
++    if (g_have_pending_user_path) {
++      continue;
++    }
++    if (launching_shell) {
++      break;
++    }
++    (void)proc_set_pending_path("/bin/ush.elf");
++  }
++
++  g_user_shell_session = 0;
++  return rc;
++}
++
++int proc_handle_timer_interrupt(struct trap_frame *frame) {
++  proc_timer_queue_wake_ready();
++  if (!g_user_trap_active || g_current_slot < 0) {
++    return 0;
++  }
++  if (g_current != &g_users[g_current_slot].proc) {
++    return 0;
++  }
++  if ((frame->sstatus & SSTATUS_SPP) != 0) {
++    return 0;
++  }
++
++  g_users[g_current_slot].frame = *frame;
++  if (g_users[g_current_slot].proc.state == PROC_RUNNING) {
++    g_users[g_current_slot].proc.state = PROC_READY;
++  }
++  g_loadtest_result.timeslice_count += 1;
++  g_loadtest_result.did_switch = 1;
++  g_run_event = PROC_RUN_TIMESLICE;
++  *frame = g_kernel_resume_frame;
++  return 1;
++}
++
++static int proc_do_fork(struct trap_frame *frame) {
++  int parent_slot = g_current_slot;
++  int child_slot = proc_alloc_slot();
++  uint64_t kernel_stack_base;
++
++  if (parent_slot < 0 || child_slot < 0) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)-1;
++    return 1;
++  }
++
++  kernel_stack_base = (uint64_t)(uintptr_t)kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
++  if (kernel_stack_base == 0) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)-1;
++    return 1;
++  }
++
++  g_users[child_slot].proc = g_users[parent_slot].proc;
++  g_users[child_slot].proc.pid = g_proc_model.next_pid++;
++  g_users[child_slot].proc.kernel_stack_base = kernel_stack_base;
++  g_users[child_slot].proc.kernel_stack_top = kernel_stack_base + PROC_KERNEL_STACK_SIZE;
++  g_users[child_slot].proc.seed.kernel_sp_top = g_users[child_slot].proc.kernel_stack_top;
++  g_users[child_slot].proc.image.user_stack_top = proc_stack_top_for_slot(child_slot);
++  g_users[child_slot].proc.image.user_stack_limit = proc_stack_limit_for_slot(child_slot);
++  g_users[child_slot].proc.state = PROC_READY;
++
++  if (proc_map_user_range(g_users[child_slot].proc.image.user_stack_limit,
++                          g_users[child_slot].proc.image.user_stack_top,
++                          PAGING_PAGE_READ | PAGING_PAGE_WRITE) != MYV_EOK) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)-1;
++    return 1;
++  }
++
++  g_users[child_slot].frame = *frame;
++  g_users[child_slot].frame.sepc += 4;
++  g_users[child_slot].frame.gpr[10] = 0;
++  proc_copy_and_relocate_stack(parent_slot, child_slot, &g_users[child_slot].frame);
++
++  frame->sepc += 4;
++  frame->gpr[10] = g_users[child_slot].proc.pid;
++  g_loadtest_result.fork_count += 1;
++  g_loadtest_result.did_switch = 1;
++  return 1;
++}
++
++static int proc_sys_ls(const char *path) {
++  struct vnode entries[16];
++  size_t count = 0;
++  size_t i;
++  const struct mount *mount = vfs_root_mount();
++  int rc;
++
++  if (mount == 0 || !mount->mounted || mount->ops == 0) {
++    return MYV_ENODEV;
++  }
++  rc = mount->ops->list(path, entries, sizeof(entries) / sizeof(entries[0]), &count);
++  if (rc != MYV_EOK) {
++    log_printf("ls: path=%s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)rc, error_string(rc));
++    return rc;
++  }
++  log_printf("ls %s:\n", path);
++  for (i = 0; i < count; ++i) {
++    log_printf("  %s%s size=%lu\n",
++               entries[i].path,
++               entries[i].type == VFS_NODE_DIR ? "/" : "",
++               (uint64_t)entries[i].size);
++  }
++  return MYV_EOK;
+ }
+-
+-static void proc_sem_wake_one(int sem_id) {
+-  struct kernel_semaphore *sem = &g_sems[sem_id];
+-  int slot;
+-  int i;
+-
+-  if (sem->waiter_count == 0) {
+-    sem->value += 1;
+-    return;
+-  }
+-
+-  slot = sem->waiters[0];
+-  for (i = 1; i < sem->waiter_count; ++i) {
+-    sem->waiters[i - 1] = sem->waiters[i];
+-  }
+-  sem->waiter_count -= 1;
+-  if (slot >= 0 && slot < PROC_MAX_USER_TASKS && g_users[slot].used) {
+-    g_users[slot].wait_reason = PROC_WAIT_NONE;
+-    g_users[slot].proc.state = PROC_READY;
+-    g_loadtest_result.semaphore_wakes += 1;
+-  }
+-}
+-
+-static void proc_pc_shutdown_release(void) {
+-  while (g_sems[0].waiter_count > 0) {
+-    proc_sem_wake_one(0);
+-  }
+-  while (g_sems[1].waiter_count > 0) {
+-    proc_sem_wake_one(1);
+-  }
+-  while (g_sems[2].waiter_count > 0) {
+-    proc_sem_wake_one(2);
+-  }
+-}
+-
+-static void proc_timer_queue_insert(int slot, uint64_t sleep_ticks) {
+-  g_timer_wait[slot].proc = &g_users[slot].proc;
+-  g_timer_wait[slot].wake_tick = clock_tick_count() + sleep_ticks;
+-  g_timer_wait[slot].active = 1;
+-}
+-
+-static void proc_timer_queue_wake_ready(void) {
+-  int i;
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    if (!g_timer_wait[i].active) {
+-      continue;
+-    }
+-    if (clock_tick_count() < g_timer_wait[i].wake_tick) {
+-      continue;
+-    }
+-    g_timer_wait[i].active = 0;
+-    if (g_users[i].used && g_users[i].proc.state == PROC_BLOCKED && g_users[i].wait_reason == PROC_WAIT_SLEEP) {
+-      g_users[i].wait_reason = PROC_WAIT_NONE;
+-      g_users[i].proc.state = PROC_READY;
+-      g_loadtest_result.wake_count += 1;
+-    }
++static int proc_sys_cat(const char *path) {
++  char buffer[256];
++  uint32_t size = 0;
++  const struct mount *mount = vfs_root_mount();
++  int rc;
++
++  if (mount == 0 || !mount->mounted || mount->ops == 0) {
++    return MYV_ENODEV;
++  }
++  rc = mount->ops->read(path, buffer, sizeof(buffer), &size);
++  if (rc != MYV_EOK) {
++    log_printf("cat: path=%s rc=%lu (%s)\n", path, (uint64_t)(unsigned long)rc, error_string(rc));
++    return rc;
++  }
++  log_printf("cat %s size=%lu\n", path, (uint64_t)size);
++  log_printf("%s\n", buffer);
++  return MYV_EOK;
++}
++
++int proc_handle_user_trap(struct trap_frame *frame) {
++  uint64_t syscall_nr;
++  int sem_id;
++
++  if (!g_user_trap_active || g_current_slot < 0) {
++    return 0;
++  }
++  if (frame->scause != 8UL) {
++    return 0;
++  }
++
++  syscall_nr = frame->gpr[17];
++  if (syscall_nr == PROC_SYSCALL_WRITE) {
++    uint64_t fd = frame->gpr[10];
++    const char *buf = (const char *)(uintptr_t)frame->gpr[11];
++    uint64_t len = frame->gpr[12];
++    uint64_t i;
++
++    frame->sepc += 4;
++    if (fd != 1) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    proc_user_access_begin();
++    for (i = 0; i < len; ++i) {
++      console_putc(buf[i]);
++    }
++    proc_user_access_end();
++    g_loadtest_result.bytes_written += len;
++    frame->gpr[10] = len;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_EXIT) {
++    frame->sepc += 4;
++    g_loadtest_result.exit_code = (int)frame->gpr[10];
++    g_users[g_current_slot].proc.state = PROC_ZOMBIE;
++    g_run_event = PROC_RUN_EXITED;
++    g_loadtest_result.did_switch = 1;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_YIELD) {
++    frame->sepc += 4;
++    frame->gpr[10] = 0;
++    g_users[g_current_slot].frame = *frame;
++    g_users[g_current_slot].proc.state = PROC_READY;
++    g_loadtest_result.yield_count += 1;
++    g_loadtest_result.did_switch = 1;
++    g_run_event = PROC_RUN_YIELDED;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_SLEEP) {
++    uint64_t sleep_ticks = frame->gpr[10];
++    frame->sepc += 4;
++    frame->gpr[10] = 0;
++    if (sleep_ticks == 0) {
++      return 1;
++    }
++    g_users[g_current_slot].frame = *frame;
++    g_users[g_current_slot].proc.state = PROC_BLOCKED;
++    g_users[g_current_slot].wait_reason = PROC_WAIT_SLEEP;
++    proc_timer_queue_insert(g_current_slot, sleep_ticks);
++    g_loadtest_result.sleep_count += 1;
++    g_loadtest_result.did_switch = 1;
++    g_run_event = PROC_RUN_BLOCKED;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_FORK) {
++    return proc_do_fork(frame);
++  }
++
++  if (syscall_nr == PROC_SYSCALL_SEM_INIT) {
++    sem_id = (int)frame->gpr[10];
++    if (sem_id >= 0 && sem_id < PROC_MAX_SEMAPHORES) {
++      g_sems[sem_id].initialized = 1;
++      g_sems[sem_id].value = (int)frame->gpr[11];
++      g_sems[sem_id].waiter_count = 0;
++      frame->gpr[10] = 0;
++      if (sem_id == 0 || sem_id == 1 || sem_id == 2) {
++        g_pc_runtime.producer_count = 2;
++        g_pc_runtime.consumer_count = 2;
++      }
++    } else {
++      frame->gpr[10] = (uint64_t)-1;
++    }
++    frame->sepc += 4;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_SEM_WAIT) {
++    sem_id = (int)frame->gpr[10];
++    frame->sepc += 4;
++    if (sem_id < 0 || sem_id >= PROC_MAX_SEMAPHORES || !g_sems[sem_id].initialized) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    if (g_sems[sem_id].value > 0) {
++      g_sems[sem_id].value -= 1;
++      frame->gpr[10] = 0;
++      return 1;
++    }
++    g_users[g_current_slot].frame = *frame;
++    g_users[g_current_slot].proc.state = PROC_BLOCKED;
++    g_users[g_current_slot].wait_reason = PROC_WAIT_SEM_BASE + (uint64_t)sem_id;
++    g_sems[sem_id].waiters[g_sems[sem_id].waiter_count++] = g_current_slot;
++    g_loadtest_result.semaphore_waits += 1;
++    g_loadtest_result.did_switch = 1;
++    g_run_event = PROC_RUN_BLOCKED;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_SEM_POST) {
++    sem_id = (int)frame->gpr[10];
++    frame->sepc += 4;
++    if (sem_id < 0 || sem_id >= PROC_MAX_SEMAPHORES || !g_sems[sem_id].initialized) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    proc_sem_wake_one(sem_id);
++    frame->gpr[10] = 0;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_PRODUCE_RESERVE) {
++    frame->sepc += 4;
++    if (g_pc_runtime.shutdown || g_pc_runtime.next_item >= g_pc_runtime.total_target) {
++      frame->gpr[10] = 0;
++    } else {
++      g_pc_runtime.next_item += 1;
++      frame->gpr[10] = (uint64_t)g_pc_runtime.next_item;
++    }
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_BUFFER_PUT) {
++    frame->sepc += 4;
++    g_pc_runtime.buffer_item = (int)frame->gpr[10];
++    g_pc_runtime.buffer_full = 1;
++    frame->gpr[10] = 0;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_BUFFER_GET) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)g_pc_runtime.buffer_item;
++    g_pc_runtime.buffer_item = 0;
++    g_pc_runtime.buffer_full = 0;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_CONSUME_COMMIT) {
++    frame->sepc += 4;
++    if (!g_pc_runtime.shutdown && g_pc_runtime.consumed_total < g_pc_runtime.total_target) {
++      g_pc_runtime.consumed_total += 1;
++    }
++    if (g_pc_runtime.consumed_total >= g_pc_runtime.total_target) {
++      g_pc_runtime.shutdown = 1;
++      proc_pc_shutdown_release();
++      frame->gpr[10] = 1;
++    } else {
++      frame->gpr[10] = 0;
++    }
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_SHOULD_STOP) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)g_pc_runtime.shutdown;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_PC_CLAIM_ROLE) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)g_pc_runtime.next_role_claim;
++    g_pc_runtime.next_role_claim += 1;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_GETC) {
++    frame->sepc += 4;
++    frame->gpr[10] = (uint64_t)console_getc();
++    return 1;
+   }
++  if (syscall_nr == PROC_SYSCALL_LS) {
++    char path[PROC_PATH_CAP];
++    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
++    frame->sepc += 4;
++    if (rc != MYV_EOK) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    if (path[0] == '\0') {
++      proc_copy_path(path, sizeof(path), "/");
++    }
++    frame->gpr[10] = (uint64_t)proc_sys_ls(path);
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_CAT) {
++    char path[PROC_PATH_CAP];
++    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
++    frame->sepc += 4;
++    if (rc != MYV_EOK) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    frame->gpr[10] = (uint64_t)proc_sys_cat(path);
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_RUN) {
++    char path[PROC_PATH_CAP];
++    char normalized[PROC_PATH_CAP];
++    int rc = proc_copy_user_string(frame->gpr[10], path, sizeof(path));
++    frame->sepc += 4;
++    if (rc != MYV_EOK || !g_user_shell_session || proc_normalize_run_path(path, normalized, sizeof(normalized)) != MYV_EOK) {
++      frame->gpr[10] = (uint64_t)-1;
++      return 1;
++    }
++    (void)proc_set_pending_path(normalized);
++    g_users[g_current_slot].proc.state = PROC_ZOMBIE;
++    g_loadtest_result.did_switch = 1;
++    g_run_event = PROC_RUN_EXITED;
++    frame->gpr[10] = 0;
++    *frame = g_kernel_resume_frame;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_FSCK) {
++    frame->sepc += 4;
++    fat_print_fsck();
++    frame->gpr[10] = 0;
++    return 1;
++  }
++
++  if (syscall_nr == PROC_SYSCALL_SHUTDOWN) {
++    frame->sepc += 4;
++    log_printf("shutdown requested from user space\n");
++    sbi_shutdown();
++    return 1;
++  }
++
++  frame->sepc += 4;
++  frame->gpr[10] = (uint64_t)-1;
++  return 1;
++}
++
++const struct process *proc_current(void) {
++  return g_current;
++}
++
++const struct proc_model_info *proc_model_info(void) {
++  return &g_proc_model;
+ }
+ 
+-static void proc_copy_and_relocate_stack(int parent_slot, int child_slot, struct trap_frame *child_frame) {
+-  uint64_t parent_lo = g_users[parent_slot].proc.image.user_stack_limit;
+-  uint64_t parent_hi = g_users[parent_slot].proc.image.user_stack_top;
+-  uint64_t child_lo = g_users[child_slot].proc.image.user_stack_limit;
+-  uint64_t delta = child_lo - parent_lo;
+-  uint64_t *src = (uint64_t *)(uintptr_t)parent_lo;
+-  uint64_t *dst = (uint64_t *)(uintptr_t)child_lo;
+-  size_t words = (size_t)(PROC_MODEL_USER_STACK_SIZE / sizeof(uint64_t));
+-  size_t i;
+-  int reg;
+-
+-  proc_user_access_begin();
+-  memcpy((void *)(uintptr_t)child_lo, (const void *)(uintptr_t)parent_lo, (size_t)PROC_MODEL_USER_STACK_SIZE);
+-  for (i = 0; i < words; ++i) {
+-    uint64_t value = src[i];
+-    if (value >= parent_lo && value < parent_hi) {
+-      dst[i] = value + delta;
+-    }
+-  }
+-  proc_user_access_end();
+-
+-  for (reg = 0; reg < 32; ++reg) {
+-    uint64_t value = child_frame->gpr[reg];
+-    if (value >= parent_lo && value < parent_hi) {
+-      child_frame->gpr[reg] = value + delta;
+-    }
+-  }
+-}
+-
+-static int proc_create_initial_task(void) {
+-  const struct uapp_blob *blob = uapp_default_blob();
+-  const struct elf64_ehdr *ehdr = blob->ehdr;
+-  const struct elf64_phdr *phdrs;
+-  uint64_t i;
+-  uint64_t load_lo = ~0UL;
+-  uint64_t load_hi = 0;
+-  int slot;
+-  uint64_t kernel_stack_base;
+-
+-  if (!proc_validate_uapp(blob)) {
+-    return MYV_EINVAL;
+-  }
+-  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(struct elf64_phdr) > blob->size) {
+-    return MYV_EINVAL;
+-  }
+-
+-  slot = proc_alloc_slot();
+-  if (slot < 0) {
+-    return MYV_ESTATE;
+-  }
+-
+-  kernel_stack_base = (uint64_t)(uintptr_t)kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
+-  if (kernel_stack_base == 0) {
+-    return MYV_ESTATE;
+-  }
+-
+-  phdrs = (const struct elf64_phdr *)(const void *)(blob->start + ehdr->e_phoff);
+-  for (i = 0; i < (uint64_t)ehdr->e_phnum; ++i) {
+-    const struct elf64_phdr *ph = &phdrs[i];
+-    uint64_t seg_start;
+-    uint64_t seg_end;
+-    int rc;
+-
+-    if (ph->p_type != UAPP_ELF_PT_LOAD || ph->p_memsz == 0) {
+-      continue;
+-    }
+-    if (ph->p_offset + ph->p_filesz > blob->size) {
+-      return MYV_EINVAL;
+-    }
+-
+-    seg_start = ph->p_vaddr;
+-    seg_end = ph->p_vaddr + ph->p_memsz;
+-    rc = proc_map_user_range(seg_start, seg_end, proc_elf_segment_flags(ph));
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-
+-    proc_user_access_begin();
+-    memset((void *)(uintptr_t)ph->p_vaddr, 0, (size_t)ph->p_memsz);
+-    memcpy((void *)(uintptr_t)ph->p_vaddr,
+-           (const void *)(uintptr_t)(blob->start + ph->p_offset),
+-           (size_t)ph->p_filesz);
+-    proc_user_access_end();
+-
+-    if (seg_start < load_lo) {
+-      load_lo = seg_start;
+-    }
+-    if (seg_end > load_hi) {
+-      load_hi = seg_end;
+-    }
+-  }
+-
+-  g_users[slot].proc.pid = g_proc_model.next_pid++;
+-  g_users[slot].proc.state = PROC_READY;
+-  proc_copy_name(g_users[slot].proc.name, uapp_default_name());
+-  g_users[slot].proc.page_table_root = paging_get_info()->root_pt_pa;
+-  g_users[slot].proc.kernel_stack_base = kernel_stack_base;
+-  g_users[slot].proc.kernel_stack_top = kernel_stack_base + PROC_KERNEL_STACK_SIZE;
+-  g_users[slot].proc.seed.kernel_sp_top = g_users[slot].proc.kernel_stack_top;
+-  g_users[slot].proc.image.user_stack_top = proc_stack_top_for_slot(slot);
+-  g_users[slot].proc.image.user_stack_limit = proc_stack_limit_for_slot(slot);
+-  g_users[slot].proc.image.load_base = load_lo;
+-  g_users[slot].proc.image.image_bytes = load_hi - load_lo;
+-  g_users[slot].proc.image.has_user_image = 1;
+-  g_users[slot].proc.flags = PROC_FLAG_USER;
+-
+-  if (proc_map_user_range(g_users[slot].proc.image.user_stack_limit,
+-                          g_users[slot].proc.image.user_stack_top,
+-                          PAGING_PAGE_READ | PAGING_PAGE_WRITE) != MYV_EOK) {
+-    return MYV_ESTATE;
+-  }
+ 
+-  memset(&g_users[slot].frame, 0, sizeof(g_users[slot].frame));
+-  g_users[slot].frame.gpr[2] = g_users[slot].proc.image.user_stack_top;
+-  g_users[slot].frame.sepc = ehdr->e_entry;
+-  g_users[slot].frame.sstatus = (csr_read_sstatus() | SSTATUS_SPIE) & ~SSTATUS_SPP;
+-  g_users[slot].proc.seed.entry_pc = ehdr->e_entry;
+-  g_users[slot].proc.seed.user_sp_top = g_users[slot].proc.image.user_stack_top;
+ 
+-  g_loadtest_result.entry = ehdr->e_entry;
+-  g_loadtest_result.user_stack_top = g_users[slot].proc.image.user_stack_top;
+-  g_loadtest_result.user_stack_limit = g_users[slot].proc.image.user_stack_limit;
+-  g_loadtest_result.load_base = load_lo;
+-  g_loadtest_result.load_end = load_hi;
+-
+-  return slot;
+-}
+-
+-void proc_init(void) {
+-  void *idle_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
+-  void *kernel_stack = kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
+-  int i;
+-
+-  memset(&g_idle_proc, 0, sizeof(g_idle_proc));
+-  memset(&g_boot_proc, 0, sizeof(g_boot_proc));
+-  memset(&g_proc_model, 0, sizeof(g_proc_model));
+-  memset(&g_kernel_resume_frame, 0, sizeof(g_kernel_resume_frame));
+-  memset(&g_loadtest_result, 0, sizeof(g_loadtest_result));
+-  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
+-  memset(g_users, 0, sizeof(g_users));
+-  memset(g_timer_wait, 0, sizeof(g_timer_wait));
+-  memset(g_sems, 0, sizeof(g_sems));
+-
+-  g_idle_proc.pid = PROC_PID_IDLE;
+-  g_idle_proc.state = PROC_READY;
+-  proc_copy_name(g_idle_proc.name, "idle");
+-  g_idle_proc.page_table_root = paging_get_info()->root_pt_pa;
+-  g_idle_proc.kernel_stack_base = (uint64_t)(uintptr_t)idle_stack;
+-  g_idle_proc.kernel_stack_top = g_idle_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
+-  g_idle_proc.seed.kernel_sp_top = g_idle_proc.kernel_stack_top;
+-  g_idle_proc.flags = PROC_FLAG_IDLE | PROC_FLAG_KERNEL;
+-
+-  g_boot_proc.pid = PROC_PID_MIN;
+-  g_boot_proc.state = PROC_RUNNING;
+-  proc_copy_name(g_boot_proc.name, "kinit");
+-  g_boot_proc.page_table_root = paging_get_info()->root_pt_pa;
+-  g_boot_proc.kernel_stack_base = (uint64_t)(uintptr_t)kernel_stack;
+-  g_boot_proc.kernel_stack_top = g_boot_proc.kernel_stack_base + PROC_KERNEL_STACK_SIZE;
+-  g_boot_proc.seed.kernel_sp_top = g_boot_proc.kernel_stack_top;
+-  g_boot_proc.flags = PROC_FLAG_KERNEL;
+-
+-  proc_set_current(&g_boot_proc, PROC_RUNNING);
+-  g_proc_model.next_pid = PROC_PID_MIN + 1;
+-  g_proc_model.current_pid = g_boot_proc.pid;
+-  g_proc_model.init_pid = g_boot_proc.pid;
+-  g_proc_model.idle_pid = g_idle_proc.pid;
+-  g_proc_model.current_state = g_boot_proc.state;
+-  g_proc_model.has_real_user_process = 0;
+-  g_user_trap_active = 0;
+-  g_run_event = PROC_RUN_NONE;
+-  g_current_slot = -1;
+-  g_rr_cursor = 0;
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    g_timer_wait[i].proc = 0;
+-  }
+-
+-  log_printf("proc init: bootstrap pid=%lu name=%s idle pid=%lu shared-kernel-aspace=yes rr_slice=%lu time-units (~100ms)\n",
+-             g_boot_proc.pid,
+-             g_boot_proc.name,
+-             g_idle_proc.pid,
+-             (uint64_t)PROC_SCHED_TIMESLICE_TIME_UNITS);
+-}
+-
+-void proc_print_model(void) {
+-  log_printf("process model:\n");
+-  log_printf("  scheduler: round-robin over multiple user tasks with shared code/data and per-task user stacks\n");
+-  log_printf("  fork model: minimal in-address-space fork copies the caller stack to a dedicated child stack slot\n");
+-  log_printf("  synchronization: kernel semaphores provide count, wait queue, P/V, and wakeup paths\n");
+-  log_printf("  producer-consumer demo: 2 producers + 2 consumers + single buffer + total 50 items\n");
+-  log_printf("  current execution entity: pid=%lu name=%s state=%s\n",
+-             g_current->pid, g_current->name, proc_state_name(g_current->state));
+-}
+-
+-void proc_print_ps(void) {
+-  int i;
+-  log_printf("process table:\n");
+-  proc_print_one(&g_idle_proc);
+-  proc_print_one(&g_boot_proc);
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    if (g_users[i].used) {
+-      proc_print_one(&g_users[i].proc);
+-    }
+-  }
+-  log_printf("  current pid=%lu next_pid=%lu loader_default=%s\n",
+-             g_proc_model.current_pid, g_proc_model.next_pid, uapp_default_name());
+-}
+-
+-void proc_print_timer_queue(void) {
+-  int i;
+-  int any = 0;
+-  log_printf("timer queue:\n");
+-  for (i = 0; i < PROC_MAX_USER_TASKS; ++i) {
+-    if (!g_timer_wait[i].active || g_timer_wait[i].proc == 0) {
+-      continue;
+-    }
+-    any = 1;
+-    log_printf("  pid=%lu name=%s state=%s remaining_ticks=%lu wake_tick=%lu reason=sleep\n",
+-               g_timer_wait[i].proc->pid,
+-               g_timer_wait[i].proc->name,
+-               proc_state_name(g_timer_wait[i].proc->state),
+-               g_timer_wait[i].wake_tick > clock_tick_count() ? g_timer_wait[i].wake_tick - clock_tick_count() : 0,
+-               g_timer_wait[i].wake_tick);
+-  }
+-  if (!any) {
+-    log_printf("  empty\n");
+-  }
+-}
+-
+-int proc_run_loadtest(void) {
+-  int slot = proc_create_initial_task();
+-
+-  if (slot < 0) {
+-    log_printf("loadtest: loader preparation failed rc=%d\n", slot);
+-    return slot;
+-  }
+-
+-  memset(&g_pc_runtime, 0, sizeof(g_pc_runtime));
+-  memset(g_sems, 0, sizeof(g_sems));
+-  g_pc_runtime.total_target = 50;
+-  g_pc_runtime.next_role_claim = 0;
+-  g_boot_proc.state = PROC_BLOCKED;
+-  g_user_trap_active = 1;
+-  g_proc_model.has_real_user_process = 1;
+-
+-  log_printf("loadtest: embedded loader reused for default target %s\n", uapp_default_name());
+-  log_printf("loadtest: entry=0x%lx user_stack=[0x%lx,0x%lx) load_range=[0x%lx,0x%lx)\n",
+-             g_loadtest_result.entry,
+-             g_loadtest_result.user_stack_limit,
+-             g_loadtest_result.user_stack_top,
+-             g_loadtest_result.load_base,
+-             g_loadtest_result.load_end);
+-
+-  while (proc_any_user_alive()) {
+-    int next;
+-
+-    proc_timer_queue_wake_ready();
+-    next = proc_find_next_ready_slot();
+-    if (next >= 0) {
+-      g_current_slot = next;
+-      proc_set_current(&g_users[next].proc, PROC_RUNNING);
+-      g_run_event = PROC_RUN_NONE;
+-      ++g_loadtest_result.scheduler_passes;
+-      proc_enter_user(&g_users[next].frame, &g_kernel_resume_frame, g_users[next].proc.kernel_stack_top);
+-      if (g_users[next].proc.state == PROC_RUNNING) {
+-        g_users[next].proc.state = PROC_READY;
+-      }
+-      continue;
+-    }
+-
+-    proc_set_current(&g_idle_proc, PROC_RUNNING);
+-    csr_set_sstatus_bits(SSTATUS_SIE);
+-    __asm__ volatile("wfi");
+-    if (g_idle_proc.state == PROC_RUNNING) {
+-      g_idle_proc.state = PROC_READY;
+-    }
+-  }
+-
+-  g_user_trap_active = 0;
+-  proc_set_current(&g_boot_proc, PROC_RUNNING);
+-  g_loadtest_result.completed = 1;
+-  log_printf("loadtest: pcdemo summary producers=%lu consumers=%lu produced=%lu consumed=%lu forks=%lu sem_waits=%lu sem_wakes=%lu buffer_capacity=1 switched=%s\n",
+-             (uint64_t)g_pc_runtime.producer_count,
+-             (uint64_t)g_pc_runtime.consumer_count,
+-             (uint64_t)g_pc_runtime.next_item,
+-             (uint64_t)g_pc_runtime.consumed_total,
+-             g_loadtest_result.fork_count,
+-             g_loadtest_result.semaphore_waits,
+-             g_loadtest_result.semaphore_wakes,
+-             g_loadtest_result.did_switch ? "yes" : "no");
+-  proc_print_ps();
+-  return MYV_EOK;
+-}
+-
+-int proc_handle_timer_interrupt(struct trap_frame *frame) {
+-  proc_timer_queue_wake_ready();
+-  if (!g_user_trap_active || g_current_slot < 0) {
+-    return 0;
+-  }
+-  if (g_current != &g_users[g_current_slot].proc) {
+-    return 0;
+-  }
+-  if ((frame->sstatus & SSTATUS_SPP) != 0) {
+-    return 0;
+-  }
+-
+-  g_users[g_current_slot].frame = *frame;
+-  if (g_users[g_current_slot].proc.state == PROC_RUNNING) {
+-    g_users[g_current_slot].proc.state = PROC_READY;
+-  }
+-  g_loadtest_result.timeslice_count += 1;
+-  g_loadtest_result.did_switch = 1;
+-  g_run_event = PROC_RUN_TIMESLICE;
+-  *frame = g_kernel_resume_frame;
+-  return 1;
+-}
+-
+-static int proc_do_fork(struct trap_frame *frame) {
+-  int parent_slot = g_current_slot;
+-  int child_slot = proc_alloc_slot();
+-  uint64_t kernel_stack_base;
+-
+-  if (parent_slot < 0 || child_slot < 0) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)-1;
+-    return 1;
+-  }
+-
+-  kernel_stack_base = (uint64_t)(uintptr_t)kmalloc((size_t)PROC_KERNEL_STACK_SIZE);
+-  if (kernel_stack_base == 0) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)-1;
+-    return 1;
+-  }
+-
+-  g_users[child_slot].proc = g_users[parent_slot].proc;
+-  g_users[child_slot].proc.pid = g_proc_model.next_pid++;
+-  g_users[child_slot].proc.kernel_stack_base = kernel_stack_base;
+-  g_users[child_slot].proc.kernel_stack_top = kernel_stack_base + PROC_KERNEL_STACK_SIZE;
+-  g_users[child_slot].proc.seed.kernel_sp_top = g_users[child_slot].proc.kernel_stack_top;
+-  g_users[child_slot].proc.image.user_stack_top = proc_stack_top_for_slot(child_slot);
+-  g_users[child_slot].proc.image.user_stack_limit = proc_stack_limit_for_slot(child_slot);
+-  g_users[child_slot].proc.state = PROC_READY;
+-
+-  if (proc_map_user_range(g_users[child_slot].proc.image.user_stack_limit,
+-                          g_users[child_slot].proc.image.user_stack_top,
+-                          PAGING_PAGE_READ | PAGING_PAGE_WRITE) != MYV_EOK) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)-1;
+-    return 1;
+-  }
+-
+-  g_users[child_slot].frame = *frame;
+-  g_users[child_slot].frame.sepc += 4;
+-  g_users[child_slot].frame.gpr[10] = 0;
+-  proc_copy_and_relocate_stack(parent_slot, child_slot, &g_users[child_slot].frame);
+-
+-  frame->sepc += 4;
+-  frame->gpr[10] = g_users[child_slot].proc.pid;
+-  g_loadtest_result.fork_count += 1;
+-  g_loadtest_result.did_switch = 1;
+-  return 1;
+-}
+-
+-int proc_handle_user_trap(struct trap_frame *frame) {
+-  uint64_t syscall_nr;
+-  int sem_id;
+-
+-  if (!g_user_trap_active || g_current_slot < 0) {
+-    return 0;
+-  }
+-  if (frame->scause != 8UL) {
+-    return 0;
+-  }
+-
+-  syscall_nr = frame->gpr[17];
+-  if (syscall_nr == PROC_SYSCALL_WRITE) {
+-    uint64_t fd = frame->gpr[10];
+-    const char *buf = (const char *)(uintptr_t)frame->gpr[11];
+-    uint64_t len = frame->gpr[12];
+-    uint64_t i;
+-
+-    frame->sepc += 4;
+-    if (fd != 1) {
+-      frame->gpr[10] = (uint64_t)-1;
+-      return 1;
+-    }
+-    proc_user_access_begin();
+-    for (i = 0; i < len; ++i) {
+-      console_putc(buf[i]);
+-    }
+-    proc_user_access_end();
+-    g_loadtest_result.bytes_written += len;
+-    frame->gpr[10] = len;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_EXIT) {
+-    frame->sepc += 4;
+-    g_users[g_current_slot].proc.state = PROC_ZOMBIE;
+-    g_run_event = PROC_RUN_EXITED;
+-    g_loadtest_result.did_switch = 1;
+-    *frame = g_kernel_resume_frame;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_YIELD) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = 0;
+-    g_users[g_current_slot].frame = *frame;
+-    g_users[g_current_slot].proc.state = PROC_READY;
+-    g_loadtest_result.yield_count += 1;
+-    g_loadtest_result.did_switch = 1;
+-    g_run_event = PROC_RUN_YIELDED;
+-    *frame = g_kernel_resume_frame;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_SLEEP) {
+-    uint64_t sleep_ticks = frame->gpr[10];
+-    frame->sepc += 4;
+-    frame->gpr[10] = 0;
+-    if (sleep_ticks == 0) {
+-      return 1;
+-    }
+-    g_users[g_current_slot].frame = *frame;
+-    g_users[g_current_slot].proc.state = PROC_BLOCKED;
+-    g_users[g_current_slot].wait_reason = PROC_WAIT_SLEEP;
+-    proc_timer_queue_insert(g_current_slot, sleep_ticks);
+-    g_loadtest_result.sleep_count += 1;
+-    g_loadtest_result.did_switch = 1;
+-    g_run_event = PROC_RUN_BLOCKED;
+-    *frame = g_kernel_resume_frame;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_FORK) {
+-    return proc_do_fork(frame);
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_SEM_INIT) {
+-    sem_id = (int)frame->gpr[10];
+-    if (sem_id >= 0 && sem_id < PROC_MAX_SEMAPHORES) {
+-      g_sems[sem_id].initialized = 1;
+-      g_sems[sem_id].value = (int)frame->gpr[11];
+-      g_sems[sem_id].waiter_count = 0;
+-      frame->gpr[10] = 0;
+-      if (sem_id == 0 || sem_id == 1 || sem_id == 2) {
+-        g_pc_runtime.producer_count = 2;
+-        g_pc_runtime.consumer_count = 2;
+-      }
+-    } else {
+-      frame->gpr[10] = (uint64_t)-1;
+-    }
+-    frame->sepc += 4;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_SEM_WAIT) {
+-    sem_id = (int)frame->gpr[10];
+-    frame->sepc += 4;
+-    if (sem_id < 0 || sem_id >= PROC_MAX_SEMAPHORES || !g_sems[sem_id].initialized) {
+-      frame->gpr[10] = (uint64_t)-1;
+-      return 1;
+-    }
+-    if (g_sems[sem_id].value > 0) {
+-      g_sems[sem_id].value -= 1;
+-      frame->gpr[10] = 0;
+-      return 1;
+-    }
+-    g_users[g_current_slot].frame = *frame;
+-    g_users[g_current_slot].proc.state = PROC_BLOCKED;
+-    g_users[g_current_slot].wait_reason = PROC_WAIT_SEM_BASE + (uint64_t)sem_id;
+-    g_sems[sem_id].waiters[g_sems[sem_id].waiter_count++] = g_current_slot;
+-    g_loadtest_result.semaphore_waits += 1;
+-    g_loadtest_result.did_switch = 1;
+-    g_run_event = PROC_RUN_BLOCKED;
+-    *frame = g_kernel_resume_frame;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_SEM_POST) {
+-    sem_id = (int)frame->gpr[10];
+-    frame->sepc += 4;
+-    if (sem_id < 0 || sem_id >= PROC_MAX_SEMAPHORES || !g_sems[sem_id].initialized) {
+-      frame->gpr[10] = (uint64_t)-1;
+-      return 1;
+-    }
+-    proc_sem_wake_one(sem_id);
+-    frame->gpr[10] = 0;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_PRODUCE_RESERVE) {
+-    frame->sepc += 4;
+-    if (g_pc_runtime.shutdown || g_pc_runtime.next_item >= g_pc_runtime.total_target) {
+-      frame->gpr[10] = 0;
+-    } else {
+-      g_pc_runtime.next_item += 1;
+-      frame->gpr[10] = (uint64_t)g_pc_runtime.next_item;
+-    }
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_BUFFER_PUT) {
+-    frame->sepc += 4;
+-    g_pc_runtime.buffer_item = (int)frame->gpr[10];
+-    g_pc_runtime.buffer_full = 1;
+-    frame->gpr[10] = 0;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_BUFFER_GET) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)g_pc_runtime.buffer_item;
+-    g_pc_runtime.buffer_item = 0;
+-    g_pc_runtime.buffer_full = 0;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_CONSUME_COMMIT) {
+-    frame->sepc += 4;
+-    if (!g_pc_runtime.shutdown && g_pc_runtime.consumed_total < g_pc_runtime.total_target) {
+-      g_pc_runtime.consumed_total += 1;
+-    }
+-    if (g_pc_runtime.consumed_total >= g_pc_runtime.total_target) {
+-      g_pc_runtime.shutdown = 1;
+-      proc_pc_shutdown_release();
+-      frame->gpr[10] = 1;
+-    } else {
+-      frame->gpr[10] = 0;
+-    }
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_SHOULD_STOP) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)g_pc_runtime.shutdown;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_CLAIM_ROLE) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)g_pc_runtime.next_role_claim;
+-    g_pc_runtime.next_role_claim += 1;
+-    return 1;
+-  }
+-
+-  if (syscall_nr == PROC_SYSCALL_PC_SHOULD_STOP) {
+-    frame->sepc += 4;
+-    frame->gpr[10] = (uint64_t)g_pc_runtime.shutdown;
+-    return 1;
+-  }
+-
+-  frame->sepc += 4;
+-  frame->gpr[10] = (uint64_t)-1;
+-  return 1;
+-}
+-
+-const struct process *proc_current(void) {
+-  return g_current;
+-}
+-
+-const struct proc_model_info *proc_model_info(void) {
+-  return &g_proc_model;
+-}
+diff --git a/user/apps/ush.c b/user/apps/ush.c
+new file mode 100644
+index 0000000..80b0c00
+--- /dev/null
++++ b/user/apps/ush.c
+@@ -0,0 +1,193 @@
++#include "syscall.h"
++
++#define USH_LINE_CAP 96
++
++static unsigned long ush_len(const char *s) {
++  unsigned long n = 0;
++  while (s[n] != '\0') {
++    ++n;
++  }
++  return n;
++}
++
++static void ush_puts(const char *s) {
++  (void)user_write(1, s, ush_len(s));
++}
++
++static int ush_streq(const char *a, const char *b) {
++  unsigned long i = 0;
++  while (a[i] != '\0' && b[i] != '\0') {
++    if (a[i] != b[i]) {
++      return 0;
++    }
++    ++i;
++  }
++  return a[i] == '\0' && b[i] == '\0';
++}
++
++static int ush_starts_with(const char *s, const char *prefix) {
++  unsigned long i = 0;
++  while (prefix[i] != '\0') {
++    if (s[i] != prefix[i]) {
++      return 0;
++    }
++    ++i;
++  }
++  return 1;
++}
++
++static void ush_copy(char *dst, unsigned long cap, const char *src) {
++  unsigned long i = 0;
++  while (i + 1 < cap && src[i] != '\0') {
++    dst[i] = src[i];
++    ++i;
++  }
++  if (cap != 0) {
++    dst[i] = '\0';
++  }
++}
++
++static void ush_make_path(char *dst, unsigned long cap, const char *arg, int bin_default) {
++  unsigned long pos = 0;
++  unsigned long i = 0;
++  const char *prefix = bin_default ? "/bin/" : "/";
++
++  if (arg[0] == '/') {
++    ush_copy(dst, cap, arg);
++    return;
++  }
++  while (prefix[pos] != '\0' && pos + 1 < cap) {
++    dst[pos] = prefix[pos];
++    ++pos;
++  }
++  while (arg[i] != '\0' && pos + 1 < cap) {
++    dst[pos++] = arg[i++];
++  }
++  dst[pos] = '\0';
++}
++
++static int ush_split(char *line, char **cmd, char **arg) {
++  unsigned long i = 0;
++
++  while (line[i] == ' ') {
++    ++i;
++  }
++  if (line[i] == '\0') {
++    return 0;
++  }
++  *cmd = &line[i];
++  while (line[i] != '\0' && line[i] != ' ') {
++    ++i;
++  }
++  if (line[i] == '\0') {
++    *arg = &line[i];
++    return 1;
++  }
++  line[i++] = '\0';
++  while (line[i] == ' ') {
++    ++i;
++  }
++  *arg = &line[i];
++  return 1;
++}
++
++static void ush_prompt(void) {
++  printf("ush> ");
++}
++
++static void ush_help(void) {
++  printf("builtins: help ls [path] cat <path> run <prog|/path> fsck halt exit\n");
++  printf("notes: current stage keeps / as the only working directory and /bin stores runnable ELF files\n");
++}
++
++int main(void) {
++  char line[USH_LINE_CAP];
++  char path[32];
++
++  printf("MyVibeOS user shell ready\n");
++  printf("filesystem root is FAT32 mounted at / ; kernel shell remains fallback-only\n");
++
++  for (;;) {
++    unsigned long len = 0;
++    ush_prompt();
++    for (;;) {
++      int ch = user_getc();
++      if (ch < 0) {
++        continue;
++      }
++      if (ch == '\r' || ch == '\n') {
++        user_write(1, "\n", 1);
++        line[len] = '\0';
++        break;
++      }
++      if ((ch == '\b' || ch == 127) && len > 0) {
++        len -= 1;
++        user_write(1, "\b \b", 3);
++        continue;
++      }
++      if (ch >= 32 && ch <= 126 && len + 1 < USH_LINE_CAP) {
++        char out = (char)ch;
++        line[len++] = out;
++        user_write(1, &out, 1);
++      }
++    }
++
++    if (line[0] == '\0') {
++      continue;
++    }
++
++    {
++      char *cmd;
++      char *arg;
++      if (!ush_split(line, &cmd, &arg)) {
++        continue;
++      }
++      if (ush_streq(cmd, "help")) {
++        ush_help();
++        continue;
++      }
++      if (ush_streq(cmd, "ls")) {
++        ush_make_path(path, sizeof(path), arg[0] != '\0' ? arg : "/", 0);
++        if (arg[0] == '\0') {
++          ush_copy(path, sizeof(path), "/");
++        }
++        (void)user_ls(path);
++        continue;
++      }
++      if (ush_streq(cmd, "cat")) {
++        if (arg[0] == '\0') {
++          printf("cat: missing path\n");
++          continue;
++        }
++        ush_make_path(path, sizeof(path), arg, 0);
++        (void)user_cat(path);
++        continue;
++      }
++      if (ush_streq(cmd, "run")) {
++        if (arg[0] == '\0') {
++          printf("run: missing program name or path\n");
++          continue;
++        }
++        ush_make_path(path, sizeof(path), arg, !ush_starts_with(arg, "/"));
++        ush_puts("run: launching ");
++        ush_puts(path);
++        ush_puts("\n");
++        (void)user_run(path);
++        continue;
++      }
++      if (ush_streq(cmd, "fsck")) {
++        (void)user_fsck();
++        continue;
++      }
++      if (ush_streq(cmd, "halt")) {
++        user_shutdown();
++      }
++      if (ush_streq(cmd, "exit")) {
++        user_exit(0);
++      }
++      ush_puts("unknown command: ");
++      ush_puts(cmd);
++      ush_puts("\n");
++    }
++  }
++}
+diff --git a/user/lib/syscall.c b/user/lib/syscall.c
+index 2252329..475c13d 100644
+--- a/user/lib/syscall.c
++++ b/user/lib/syscall.c
+@@ -69,8 +69,34 @@ int user_pc_consume_commit(int item) {
+ 
+ int user_pc_should_stop(void) {
+   return (int)user_syscall3(USER_SYS_PC_SHOULD_STOP, 0, 0, 0);
+-}
++}
+ 
+ int user_pc_claim_role(void) {
+   return (int)user_syscall3(USER_SYS_PC_CLAIM_ROLE, 0, 0, 0);
+-}
+\ No newline at end of file
++}
++
++int user_getc(void) {
++  return (int)user_syscall3(USER_SYS_GETC, 0, 0, 0);
++}
++
++int user_ls(const char *path) {
++  return (int)user_syscall3(USER_SYS_LS, (unsigned long)path, 0, 0);
++}
++
++int user_cat(const char *path) {
++  return (int)user_syscall3(USER_SYS_CAT, (unsigned long)path, 0, 0);
++}
++
++int user_run(const char *path) {
++  return (int)user_syscall3(USER_SYS_RUN, (unsigned long)path, 0, 0);
++}
++
++int user_fsck(void) {
++  return (int)user_syscall3(USER_SYS_FSCK, 0, 0, 0);
++}
++
++void user_shutdown(void) {
++  (void)user_syscall3(USER_SYS_SHUTDOWN, 0, 0, 0);
++  for (;;) {
++  }
++}
+diff --git a/user/lib/syscall.h b/user/lib/syscall.h
+index 34f4e52..d564725 100644
+--- a/user/lib/syscall.h
++++ b/user/lib/syscall.h
+@@ -17,6 +17,12 @@
+ #define USER_SYS_PC_CONSUME_COMMIT 12UL
+ #define USER_SYS_PC_SHOULD_STOP 13UL
+ #define USER_SYS_PC_CLAIM_ROLE 14UL
++#define USER_SYS_GETC 15UL
++#define USER_SYS_LS 16UL
++#define USER_SYS_CAT 17UL
++#define USER_SYS_RUN 18UL
++#define USER_SYS_FSCK 19UL
++#define USER_SYS_SHUTDOWN 20UL
+ 
+ #define USER_SLEEP_TICKS_PER_SECOND 10UL
+ 
+@@ -36,6 +42,12 @@ int user_pc_buffer_get(void);
+ int user_pc_consume_commit(int item);
+ int user_pc_should_stop(void);
+ int user_pc_claim_role(void);
++int user_getc(void);
++int user_ls(const char *path);
++int user_cat(const char *path);
++int user_run(const char *path);
++int user_fsck(void);
++void user_shutdown(void);
+ int printf(const char *fmt, ...);
+ 
+ #endif
+-- 
+2.34.1
+

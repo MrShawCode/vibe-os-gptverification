@@ -1,0 +1,911 @@
+From d45f2269b3ea076795f1258ba95e74d8a16b4c56 Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Tue, 7 Apr 2026 22:52:31 +0800
+Subject: [PATCH] 1.1
+
+---
+ .gitignore               |   9 ++++
+ Makefile                 |  61 +++++++++++++++++++++
+ README.txt               |  28 ++++++++++
+ host-tools/gen_tags.sh   |  25 +++++++++
+ host-tools/verify_run.sh |   4 ++
+ kernel/boot/start.S      |  31 +++++++++++
+ kernel/dev/.gitkeep      |   1 +
+ kernel/fs/.gitkeep       |   1 +
+ kernel/hal/console.c     |  21 ++++++++
+ kernel/hal/log.c         |  45 ++++++++++++++++
+ kernel/hal/panic.c       |  25 +++++++++
+ kernel/hal/sbi.c         |  45 ++++++++++++++++
+ kernel/include/boot.h    |   8 +++
+ kernel/include/console.h |   9 ++++
+ kernel/include/format.h  |  11 ++++
+ kernel/include/log.h     |  12 +++++
+ kernel/include/panic.h   |   6 +++
+ kernel/include/sbi.h     |  17 ++++++
+ kernel/include/shell.h   |   8 +++
+ kernel/include/string.h  |  10 ++++
+ kernel/include/types.h   |  13 +++++
+ kernel/main.c            |  16 ++++++
+ kernel/mm/.gitkeep       |   1 +
+ kernel/proc/.gitkeep     |   1 +
+ kernel/shell/shell.c     | 111 +++++++++++++++++++++++++++++++++++++++
+ kernel/utils/string.c    | 101 +++++++++++++++++++++++++++++++++++
+ libs/.gitkeep            |   1 +
+ linker.ld                |  36 +++++++++++++
+ user/.gitkeep            |   1 +
+ utils/.gitkeep           |   1 +
+ 30 files changed, 659 insertions(+)
+ create mode 100644 .gitignore
+ create mode 100644 Makefile
+ create mode 100644 README.txt
+ create mode 100644 host-tools/gen_tags.sh
+ create mode 100644 host-tools/verify_run.sh
+ create mode 100644 kernel/boot/start.S
+ create mode 100644 kernel/dev/.gitkeep
+ create mode 100644 kernel/fs/.gitkeep
+ create mode 100644 kernel/hal/console.c
+ create mode 100644 kernel/hal/log.c
+ create mode 100644 kernel/hal/panic.c
+ create mode 100644 kernel/hal/sbi.c
+ create mode 100644 kernel/include/boot.h
+ create mode 100644 kernel/include/console.h
+ create mode 100644 kernel/include/format.h
+ create mode 100644 kernel/include/log.h
+ create mode 100644 kernel/include/panic.h
+ create mode 100644 kernel/include/sbi.h
+ create mode 100644 kernel/include/shell.h
+ create mode 100644 kernel/include/string.h
+ create mode 100644 kernel/include/types.h
+ create mode 100644 kernel/main.c
+ create mode 100644 kernel/mm/.gitkeep
+ create mode 100644 kernel/proc/.gitkeep
+ create mode 100644 kernel/shell/shell.c
+ create mode 100644 kernel/utils/string.c
+ create mode 100644 libs/.gitkeep
+ create mode 100644 linker.ld
+ create mode 100644 user/.gitkeep
+ create mode 100644 utils/.gitkeep
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..a7b70b3
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,9 @@
++build/
++prompts/
++前置约束.md
++cscope.out
++cscope.in.out
++cscope.po.out
++cscope.files
++tags
++
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..a39f287
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,61 @@
++PROJECT := MyVibeOS
++BUILD_DIR := build
++ELF := $(BUILD_DIR)/$(PROJECT).elf
++MAP := $(BUILD_DIR)/$(PROJECT).map
++
++CROSS ?= riscv64-linux-gnu-
++CC := $(CROSS)gcc
++LD := $(CC)
++OBJDUMP := $(CROSS)objdump
++
++QEMU ?= qemu-system-riscv64
++
++CFLAGS := -Wall -Wextra -Werror -std=c11 -ffreestanding -fno-builtin -fno-pic \
++	-fno-stack-protector -mcmodel=medany -march=rv64imac -mabi=lp64 \
++	-nostdlib -nostartfiles -Ikernel/include
++LDFLAGS := -nostdlib -nostartfiles -static -Wl,-Map,$(MAP) -T linker.ld
++
++C_SRCS := \
++	kernel/main.c \
++	kernel/hal/console.c \
++	kernel/hal/log.c \
++	kernel/hal/panic.c \
++	kernel/hal/sbi.c \
++	kernel/shell/shell.c \
++	kernel/utils/string.c
++
++ASM_SRCS := \
++	kernel/boot/start.S
++
++OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
++	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS))
++
++QEMUFLAGS := -machine virt -m 128M -smp 1 -nographic -bios default -kernel $(ELF)
++
++.PHONY: all run clean cscope
++
++all: $(ELF)
++
++$(ELF): $(OBJS) linker.ld | $(BUILD_DIR)
++	$(LD) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
++
++$(BUILD_DIR)/%.o: %.c
++	@mkdir -p $(dir $@)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(BUILD_DIR)/%.o: %.S
++	@mkdir -p $(dir $@)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(BUILD_DIR):
++	@mkdir -p $(BUILD_DIR)
++
++run: $(ELF)
++	$(QEMU) $(QEMUFLAGS)
++
++cscope:
++	@./host-tools/gen_tags.sh
++
++clean:
++	rm -rf $(BUILD_DIR) cscope.out cscope.in.out cscope.po.out cscope.files tags
++
+diff --git a/README.txt b/README.txt
+new file mode 100644
+index 0000000..7d6572b
+--- /dev/null
++++ b/README.txt
+@@ -0,0 +1,28 @@
++MyVibeOS
++
++MyVibeOS is a teaching-oriented RISC-V monolithic kernel project targeting
++QEMU `riscv64 virt` with the boot flow fixed as `OpenSBI -> S-mode kernel`.
++
++Stage 1 goals:
++- boot a minimal S-mode kernel through OpenSBI
++- route console input/output, shell I/O, logs, and panic output through SBI
++- enter a tiny kernel shell automatically after boot
++- support `help`, `dmesg`, and `halt`
++
++Project layout:
++- `kernel/`      kernel code
++- `user/`        reserved for user code
++- `libs/`        reserved for user-space libraries
++- `build/`       generated build artifacts
++- `utils/`       shared helpers
++- `host-tools/`  host-side helper scripts
++
++Key commands:
++- `make`         build `build/MyVibeOS.elf`
++- `make run`     build and run on QEMU with OpenSBI
++- `make cscope`  generate cscope files if available, otherwise ctags tags
++- `make clean`   remove `build/` and generated tag files
++
++Notes:
++- The current kernel intentionally avoids direct UART/MMIO access.
++- Console support relies on the OpenSBI-provided SBI console calls.
+diff --git a/host-tools/gen_tags.sh b/host-tools/gen_tags.sh
+new file mode 100644
+index 0000000..f2c2463
+--- /dev/null
++++ b/host-tools/gen_tags.sh
+@@ -0,0 +1,25 @@
++#!/usr/bin/env bash
++set -eu
++
++root_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
++cd "$root_dir"
++
++tmp_list="$(mktemp)"
++trap 'rm -f "$tmp_list"' EXIT
++
++find kernel user libs utils host-tools -type f \
++  \( -name '*.c' -o -name '*.h' -o -name '*.S' -o -name '*.s' \) \
++  | sort > "$tmp_list"
++
++if command -v cscope >/dev/null 2>&1; then
++  cp "$tmp_list" cscope.files
++  cscope -b -q -k -i cscope.files
++  rm -f cscope.files
++  echo "generated cscope database"
++elif command -v ctags >/dev/null 2>&1; then
++  ctags -L "$tmp_list"
++  echo "generated tags with ctags"
++else
++  echo "error: neither cscope nor ctags is installed" >&2
++  exit 1
++fi
+diff --git a/host-tools/verify_run.sh b/host-tools/verify_run.sh
+new file mode 100644
+index 0000000..72c4501
+--- /dev/null
++++ b/host-tools/verify_run.sh
+@@ -0,0 +1,4 @@
++#!/usr/bin/env bash
++set -eu
++cd /mnt/d/SynologyDrive/CURRENT/AI-vibe-os/codes/gpt-verif-git
++(sleep 1; printf 'help\ndmesg\nhalt\n') | timeout 10s make run
+\ No newline at end of file
+diff --git a/kernel/boot/start.S b/kernel/boot/start.S
+new file mode 100644
+index 0000000..dc318cf
+--- /dev/null
++++ b/kernel/boot/start.S
+@@ -0,0 +1,31 @@
++    .section .text.entry
++    .globl _start
++    .globl _stack_top
++    .extern __bss_start
++    .extern __bss_end
++    .extern kernel_main
++
++_start:
++    la sp, _stack_top
++
++    la t0, __bss_start
++    la t1, __bss_end
++1:
++    bgeu t0, t1, 2f
++    sd zero, 0(t0)
++    addi t0, t0, 8
++    j 1b
++
++2:
++    call kernel_main
++
++3:
++    wfi
++    j 3b
++
++    .section .bss.stack, "aw", @nobits
++    .align 16
++    .globl _stack_bottom
++_stack_bottom:
++    .space 16384
++_stack_top:
+diff --git a/kernel/dev/.gitkeep b/kernel/dev/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/kernel/dev/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/kernel/fs/.gitkeep b/kernel/fs/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/kernel/fs/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/kernel/hal/console.c b/kernel/hal/console.c
+new file mode 100644
+index 0000000..cf4ec3f
+--- /dev/null
++++ b/kernel/hal/console.c
+@@ -0,0 +1,21 @@
++#include "console.h"
++#include "sbi.h"
++
++void console_init(void) {}
++
++void console_putc(char ch) {
++  if (ch == '\n') {
++    sbi_console_putchar('\r');
++  }
++  sbi_console_putchar((unsigned char)ch);
++}
++
++void console_write(const char *s) {
++  while (*s != '\0') {
++    console_putc(*s++);
++  }
++}
++
++int console_getc(void) {
++  return sbi_console_getchar();
++}
+diff --git a/kernel/hal/log.c b/kernel/hal/log.c
+new file mode 100644
+index 0000000..5afea29
+--- /dev/null
++++ b/kernel/hal/log.c
+@@ -0,0 +1,45 @@
++#include <stdarg.h>
++
++#include "console.h"
++#include "format.h"
++#include "log.h"
++
++#define LOG_BUFFER_CAPACITY 4096
++
++static char g_log_buffer[LOG_BUFFER_CAPACITY];
++static size_t g_log_length;
++
++static void log_sink_putc(char ch, void *ctx) {
++  (void)ctx;
++  console_putc(ch);
++  if (g_log_length + 1 < LOG_BUFFER_CAPACITY) {
++    g_log_buffer[g_log_length++] = ch;
++    g_log_buffer[g_log_length] = '\0';
++  }
++}
++
++void log_init(void) {
++  g_log_length = 0;
++  g_log_buffer[0] = '\0';
++}
++
++void log_write(const char *s) {
++  while (*s != '\0') {
++    log_sink_putc(*s++, 0);
++  }
++}
++
++void log_printf(const char *fmt, ...) {
++  va_list args;
++  va_start(args, fmt);
++  vformat_to(log_sink_putc, 0, fmt, args);
++  va_end(args);
++}
++
++const char *log_buffer_data(void) {
++  return g_log_buffer;
++}
++
++size_t log_buffer_size(void) {
++  return g_log_length;
++}
+diff --git a/kernel/hal/panic.c b/kernel/hal/panic.c
+new file mode 100644
+index 0000000..0e74b10
+--- /dev/null
++++ b/kernel/hal/panic.c
+@@ -0,0 +1,25 @@
++#include <stdarg.h>
++
++#include "console.h"
++#include "format.h"
++#include "panic.h"
++
++static void panic_sink_putc(char ch, void *ctx) {
++  (void)ctx;
++  console_putc(ch);
++}
++
++void panic(const char *fmt, ...) {
++  va_list args;
++
++  console_write("\npanic: ");
++  va_start(args, fmt);
++  vformat_to(panic_sink_putc, 0, fmt, args);
++  va_end(args);
++  console_write("\n");
++
++  for (;;) {
++    __asm__ volatile("wfi");
++  }
++}
++
+diff --git a/kernel/hal/sbi.c b/kernel/hal/sbi.c
+new file mode 100644
+index 0000000..92c9aa1
+--- /dev/null
++++ b/kernel/hal/sbi.c
+@@ -0,0 +1,45 @@
++#include "sbi.h"
++
++#define SBI_LEGACY_CONSOLE_PUTCHAR 0x1
++#define SBI_LEGACY_CONSOLE_GETCHAR 0x2
++#define SBI_EXT_SRST 0x53525354
++#define SBI_EXT_SRST_RESET 0x0
++#define SBI_SRST_SHUTDOWN 0x0
++#define SBI_SRST_REASON_NONE 0x0
++
++struct sbiret sbi_ecall(long ext, long fid, long arg0, long arg1, long arg2,
++                        long arg3, long arg4, long arg5) {
++  register long a0 __asm__("a0") = arg0;
++  register long a1 __asm__("a1") = arg1;
++  register long a2 __asm__("a2") = arg2;
++  register long a3 __asm__("a3") = arg3;
++  register long a4 __asm__("a4") = arg4;
++  register long a5 __asm__("a5") = arg5;
++  register long a6 __asm__("a6") = fid;
++  register long a7 __asm__("a7") = ext;
++
++  __asm__ volatile("ecall"
++               : "+r"(a0), "+r"(a1)
++               : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
++               : "memory");
++
++  return (struct sbiret){.error = a0, .value = a1};
++}
++
++void sbi_console_putchar(int ch) {
++  (void)sbi_ecall(SBI_LEGACY_CONSOLE_PUTCHAR, 0, ch, 0, 0, 0, 0, 0);
++}
++
++int sbi_console_getchar(void) {
++  struct sbiret ret = sbi_ecall(SBI_LEGACY_CONSOLE_GETCHAR, 0, 0, 0, 0, 0, 0, 0);
++  return (int)ret.error;
++}
++
++void sbi_shutdown(void) {
++  (void)sbi_ecall(SBI_EXT_SRST, SBI_EXT_SRST_RESET, SBI_SRST_SHUTDOWN,
++                  SBI_SRST_REASON_NONE, 0, 0, 0, 0);
++  for (;;) {
++    __asm__ volatile("wfi");
++  }
++}
++
+diff --git a/kernel/include/boot.h b/kernel/include/boot.h
+new file mode 100644
+index 0000000..19f0921
+--- /dev/null
++++ b/kernel/include/boot.h
+@@ -0,0 +1,8 @@
++#ifndef MYVIBEOS_BOOT_H
++#define MYVIBEOS_BOOT_H
++
++#include "types.h"
++
++void kernel_main(uint64_t hartid, uint64_t fdt_addr);
++
++#endif
+diff --git a/kernel/include/console.h b/kernel/include/console.h
+new file mode 100644
+index 0000000..809c987
+--- /dev/null
++++ b/kernel/include/console.h
+@@ -0,0 +1,9 @@
++#ifndef MYVIBEOS_CONSOLE_H
++#define MYVIBEOS_CONSOLE_H
++
++void console_init(void);
++void console_putc(char ch);
++void console_write(const char *s);
++int console_getc(void);
++
++#endif
+diff --git a/kernel/include/format.h b/kernel/include/format.h
+new file mode 100644
+index 0000000..0ceb80d
+--- /dev/null
++++ b/kernel/include/format.h
+@@ -0,0 +1,11 @@
++#ifndef MYVIBEOS_FORMAT_H
++#define MYVIBEOS_FORMAT_H
++
++#include <stdarg.h>
++#include "types.h"
++
++typedef void (*format_putc_fn)(char ch, void *ctx);
++
++void vformat_to(format_putc_fn putc_fn, void *ctx, const char *fmt, va_list args);
++
++#endif
+diff --git a/kernel/include/log.h b/kernel/include/log.h
+new file mode 100644
+index 0000000..0f92bf6
+--- /dev/null
++++ b/kernel/include/log.h
+@@ -0,0 +1,12 @@
++#ifndef MYVIBEOS_LOG_H
++#define MYVIBEOS_LOG_H
++
++#include "types.h"
++
++void log_init(void);
++void log_printf(const char *fmt, ...);
++void log_write(const char *s);
++const char *log_buffer_data(void);
++size_t log_buffer_size(void);
++
++#endif
+diff --git a/kernel/include/panic.h b/kernel/include/panic.h
+new file mode 100644
+index 0000000..7a0ffdc
+--- /dev/null
++++ b/kernel/include/panic.h
+@@ -0,0 +1,6 @@
++#ifndef MYVIBEOS_PANIC_H
++#define MYVIBEOS_PANIC_H
++
++void panic(const char *fmt, ...);
++
++#endif
+diff --git a/kernel/include/sbi.h b/kernel/include/sbi.h
+new file mode 100644
+index 0000000..5bd4520
+--- /dev/null
++++ b/kernel/include/sbi.h
+@@ -0,0 +1,17 @@
++#ifndef MYVIBEOS_SBI_H
++#define MYVIBEOS_SBI_H
++
++#include "types.h"
++
++struct sbiret {
++  long error;
++  long value;
++};
++
++struct sbiret sbi_ecall(long ext, long fid, long arg0, long arg1, long arg2,
++                        long arg3, long arg4, long arg5);
++void sbi_console_putchar(int ch);
++int sbi_console_getchar(void);
++void sbi_shutdown(void);
++
++#endif
+diff --git a/kernel/include/shell.h b/kernel/include/shell.h
+new file mode 100644
+index 0000000..70eb0ea
+--- /dev/null
++++ b/kernel/include/shell.h
+@@ -0,0 +1,8 @@
++#ifndef MYVIBEOS_SHELL_H
++#define MYVIBEOS_SHELL_H
++
++#include "types.h"
++
++void shell_run(uint64_t hartid, uint64_t fdt_addr);
++
++#endif
+diff --git a/kernel/include/string.h b/kernel/include/string.h
+new file mode 100644
+index 0000000..76a1d19
+--- /dev/null
++++ b/kernel/include/string.h
+@@ -0,0 +1,10 @@
++#ifndef MYVIBEOS_STRING_H
++#define MYVIBEOS_STRING_H
++
++#include "types.h"
++
++size_t strlen(const char *s);
++int strcmp(const char *lhs, const char *rhs);
++void *memset(void *dst, int value, size_t len);
++
++#endif
+diff --git a/kernel/include/types.h b/kernel/include/types.h
+new file mode 100644
+index 0000000..197ccd9
+--- /dev/null
++++ b/kernel/include/types.h
+@@ -0,0 +1,13 @@
++#ifndef MYVIBEOS_TYPES_H
++#define MYVIBEOS_TYPES_H
++
++typedef unsigned long uint64_t;
++typedef signed long int64_t;
++typedef unsigned int uint32_t;
++typedef signed int int32_t;
++typedef unsigned short uint16_t;
++typedef unsigned char uint8_t;
++typedef unsigned long size_t;
++typedef long ssize_t;
++
++#endif
+diff --git a/kernel/main.c b/kernel/main.c
+new file mode 100644
+index 0000000..a52436c
+--- /dev/null
++++ b/kernel/main.c
+@@ -0,0 +1,16 @@
++#include "boot.h"
++#include "console.h"
++#include "log.h"
++#include "shell.h"
++
++void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
++  console_init();
++  log_init();
++
++  log_printf("MyVibeOS stage1 booting via OpenSBI console\n");
++  log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
++  log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
++  log_printf("\n");
++
++  shell_run(hartid, fdt_addr);
++}
+diff --git a/kernel/mm/.gitkeep b/kernel/mm/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/kernel/mm/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/kernel/proc/.gitkeep b/kernel/proc/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/kernel/proc/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+new file mode 100644
+index 0000000..938524d
+--- /dev/null
++++ b/kernel/shell/shell.c
+@@ -0,0 +1,111 @@
++#include "console.h"
++#include "log.h"
++#include "sbi.h"
++#include "shell.h"
++#include "string.h"
++
++#define SHELL_INPUT_CAPACITY 128
++
++struct shell_context {
++  uint64_t hartid;
++  uint64_t fdt_addr;
++};
++
++struct shell_command {
++  const char *name;
++  const char *help;
++  void (*handler)(struct shell_context *ctx);
++};
++
++static void shell_prompt(void) {
++  console_write("MyVibeOS> ");
++}
++
++static void cmd_help(struct shell_context *ctx) {
++  (void)ctx;
++  console_write("help  - show available kernel shell commands\n");
++  console_write("dmesg - show buffered boot/runtime log output\n");
++  console_write("halt  - request shutdown through OpenSBI system reset\n");
++}
++
++static void cmd_dmesg(struct shell_context *ctx) {
++  (void)ctx;
++  console_write("---- kernel log begin ----\n");
++  console_write(log_buffer_data());
++  if (log_buffer_size() == 0) {
++    console_write("(log buffer is empty)\n");
++  } else if (log_buffer_data()[log_buffer_size() - 1] != '\n') {
++    console_write("\n");
++  }
++  console_write("---- kernel log end ----\n");
++}
++
++static void cmd_halt(struct shell_context *ctx) {
++  (void)ctx;
++  log_printf("halt requested: shutting down QEMU via OpenSBI\n");
++  sbi_shutdown();
++}
++
++static const struct shell_command g_commands[] = {
++    {"help", "show available kernel shell commands", cmd_help},
++    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
++    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
++};
++
++static void execute_command(struct shell_context *ctx, const char *line) {
++  size_t i;
++
++  if (line[0] == '\0') {
++    return;
++  }
++
++  for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
++    if (strcmp(line, g_commands[i].name) == 0) {
++      g_commands[i].handler(ctx);
++      return;
++    }
++  }
++
++  log_printf("unknown command: %s\n", line);
++}
++
++void shell_run(uint64_t hartid, uint64_t fdt_addr) {
++  struct shell_context ctx = {.hartid = hartid, .fdt_addr = fdt_addr};
++  char line[SHELL_INPUT_CAPACITY];
++  size_t len = 0;
++
++  log_printf("kernel shell ready: hartid=%lu fdt=0x%lx\n", ctx.hartid, ctx.fdt_addr);
++  log_printf("type 'help' to list commands\n");
++
++  shell_prompt();
++
++  for (;;) {
++    int ch = console_getc();
++
++    if (ch < 0) {
++      continue;
++    }
++
++    if (ch == '\r' || ch == '\n') {
++      console_write("\n");
++      line[len] = '\0';
++      execute_command(&ctx, line);
++      len = 0;
++      shell_prompt();
++      continue;
++    }
++
++    if ((ch == '\b' || ch == 127) && len > 0) {
++      --len;
++      console_write("\b \b");
++      continue;
++    }
++
++    if (ch >= 32 && ch <= 126) {
++      if (len + 1 < SHELL_INPUT_CAPACITY) {
++        line[len++] = (char)ch;
++        console_putc((char)ch);
++      }
++    }
++  }
++}
+diff --git a/kernel/utils/string.c b/kernel/utils/string.c
+new file mode 100644
+index 0000000..62c5b1d
+--- /dev/null
++++ b/kernel/utils/string.c
+@@ -0,0 +1,101 @@
++#include <stdarg.h>
++
++#include "format.h"
++#include "string.h"
++
++size_t strlen(const char *s) {
++  size_t len = 0;
++  while (s[len] != '\0') {
++    ++len;
++  }
++  return len;
++}
++
++int strcmp(const char *lhs, const char *rhs) {
++  while (*lhs != '\0' && *lhs == *rhs) {
++    ++lhs;
++    ++rhs;
++  }
++  return (unsigned char)*lhs - (unsigned char)*rhs;
++}
++
++void *memset(void *dst, int value, size_t len) {
++  size_t i;
++  unsigned char *ptr = (unsigned char *)dst;
++
++  for (i = 0; i < len; ++i) {
++    ptr[i] = (unsigned char)value;
++  }
++  return dst;
++}
++
++static void format_put_unsigned(format_putc_fn putc_fn, void *ctx, uint64_t value,
++                                unsigned base, int min_width) {
++  char buf[32];
++  int idx = 0;
++
++  do {
++    unsigned digit = (unsigned)(value % base);
++    buf[idx++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
++    value /= base;
++  } while (value != 0);
++
++  while (idx < min_width) {
++    buf[idx++] = '0';
++  }
++
++  while (idx > 0) {
++    putc_fn(buf[--idx], ctx);
++  }
++}
++
++void vformat_to(format_putc_fn putc_fn, void *ctx, const char *fmt, va_list args) {
++  while (*fmt != '\0') {
++    if (*fmt != '%') {
++      putc_fn(*fmt++, ctx);
++      continue;
++    }
++
++    ++fmt;
++
++    if (*fmt == '%') {
++      putc_fn(*fmt++, ctx);
++      continue;
++    }
++
++    if (*fmt == 'l' && fmt[1] == 'u') {
++      fmt += 2;
++      format_put_unsigned(putc_fn, ctx, va_arg(args, uint64_t), 10, 0);
++      continue;
++    }
++
++    if (*fmt == 'l' && fmt[1] == 'x') {
++      fmt += 2;
++      format_put_unsigned(putc_fn, ctx, va_arg(args, uint64_t), 16, 0);
++      continue;
++    }
++
++    if (*fmt == 's') {
++      const char *s = va_arg(args, const char *);
++      if (s == 0) {
++        s = "(null)";
++      }
++      while (*s != '\0') {
++        putc_fn(*s++, ctx);
++      }
++      ++fmt;
++      continue;
++    }
++
++    if (*fmt == 'c') {
++      putc_fn((char)va_arg(args, int), ctx);
++      ++fmt;
++      continue;
++    }
++
++    putc_fn('%', ctx);
++    if (*fmt != '\0') {
++      putc_fn(*fmt++, ctx);
++    }
++  }
++}
+diff --git a/libs/.gitkeep b/libs/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/libs/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/linker.ld b/linker.ld
+new file mode 100644
+index 0000000..018001d
+--- /dev/null
++++ b/linker.ld
+@@ -0,0 +1,36 @@
++OUTPUT_ARCH(riscv)
++ENTRY(_start)
++
++SECTIONS
++{
++  . = 0x80200000;
++
++  .text : ALIGN(4K) {
++    __text_start = .;
++    KEEP(*(.text.entry))
++    *(.text .text.*)
++    __text_end = .;
++  }
++
++  .rodata : ALIGN(16) {
++    __rodata_start = .;
++    *(.rodata .rodata.*)
++    __rodata_end = .;
++  }
++
++  .data : ALIGN(16) {
++    __data_start = .;
++    *(.data .data.*)
++    __data_end = .;
++  }
++
++  .bss : ALIGN(16) {
++    __bss_start = .;
++    *(.bss .bss.*)
++    *(COMMON)
++    __bss_end = .;
++  }
++
++  . = ALIGN(16);
++  __kernel_end = .;
++}
+diff --git a/user/.gitkeep b/user/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/user/.gitkeep
+@@ -0,0 +1 @@
++
+diff --git a/utils/.gitkeep b/utils/.gitkeep
+new file mode 100644
+index 0000000..8b13789
+--- /dev/null
++++ b/utils/.gitkeep
+@@ -0,0 +1 @@
++
+-- 
+2.34.1
+

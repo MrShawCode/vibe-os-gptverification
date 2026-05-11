@@ -1,0 +1,1428 @@
+From f8ab2986e2a9601cdc02421f2f3583529812325c Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Wed, 8 Apr 2026 18:47:33 +0800
+Subject: [PATCH] 6.3
+
+---
+ Makefile               |    1 +
+ kernel/fs/fat32.c      | 1061 ++++++++++++++++++++++------------------
+ kernel/fs/vfs.c        |  168 +++++++
+ kernel/include/fat32.h |   11 +
+ kernel/include/vfs.h   |   43 ++
+ kernel/main.c          |    4 +-
+ kernel/shell/shell.c   |   15 +
+ 7 files changed, 830 insertions(+), 473 deletions(-)
+ create mode 100644 kernel/fs/vfs.c
+ create mode 100644 kernel/include/vfs.h
+
+diff --git a/Makefile b/Makefile
+index e40f2d5..e93e561 100644
+--- a/Makefile
++++ b/Makefile
+@@ -40,6 +40,7 @@ C_SRCS := \
+ 	kernel/dev/platform_irq.c \
+ 	kernel/dev/virtio_blk.c \
+ 	kernel/fs/fat32.c \
++	kernel/fs/vfs.c \
+ 	kernel/mm/heap.c \
+ 	kernel/mm/page_alloc.c \
+ 	kernel/mm/paging.c \
+diff --git a/kernel/fs/fat32.c b/kernel/fs/fat32.c
+index 2f3ccb0..0988973 100644
+--- a/kernel/fs/fat32.c
++++ b/kernel/fs/fat32.c
+@@ -1,38 +1,38 @@
+-#include "fat32.h"
+-
+-#include "block.h"
+-#include "error.h"
+-#include "log.h"
+-#include "string.h"
+-
+-#define FAT_ATTR_DIRECTORY 0x10U
+-#define FAT_ATTR_LONG_NAME 0x0fU
+-#define FAT_CLUSTER_END 0x0ffffff8UL
+-#define FAT_INVALID_CLUSTER 0xffffffffUL
+-#define FAT_SECTOR_SIZE 512UL
+-
+-struct fat_dirent_view {
+-  char name[13];
+-  uint8_t attr;
+-  uint32_t first_cluster;
+-  uint32_t size;
+-};
+-
+-static struct fat_info g_fat_info;
+-static uint8_t g_fat_sector[FAT_SECTOR_SIZE];
+-static uint8_t g_fat_cluster[FAT_SECTOR_SIZE * 2UL];
+-
+-static uint16_t rd16(const uint8_t *p) {
+-  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+-}
+-
+-static uint32_t rd32(const uint8_t *p) {
+-  return (uint32_t)p[0] |
+-         ((uint32_t)p[1] << 8) |
+-         ((uint32_t)p[2] << 16) |
+-         ((uint32_t)p[3] << 24);
+-}
+-
++#include "fat32.h"
++
++#include "block.h"
++#include "error.h"
++#include "log.h"
++#include "string.h"
++
++#define FAT_ATTR_DIRECTORY 0x10U
++#define FAT_ATTR_LONG_NAME 0x0fU
++#define FAT_CLUSTER_END 0x0ffffff8UL
++#define FAT_INVALID_CLUSTER 0xffffffffUL
++#define FAT_SECTOR_SIZE 512UL
++
++struct fat_dirent_view {
++  char name[13];
++  uint8_t attr;
++  uint32_t first_cluster;
++  uint32_t size;
++};
++
++static struct fat_info g_fat_info;
++static uint8_t g_fat_sector[FAT_SECTOR_SIZE];
++static uint8_t g_fat_cluster[FAT_SECTOR_SIZE * 2UL];
++
++static uint16_t rd16(const uint8_t *p) {
++  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static uint32_t rd32(const uint8_t *p) {
++  return (uint32_t)p[0] |
++         ((uint32_t)p[1] << 8) |
++         ((uint32_t)p[2] << 16) |
++         ((uint32_t)p[3] << 24);
++}
++
+ static int ascii_upper(int ch) {
+   if (ch >= 'a' && ch <= 'z') {
+     return ch - 'a' + 'A';
+@@ -40,442 +40,559 @@ static int ascii_upper(int ch) {
+   return ch;
+ }
+ 
+-static void copy_cstr(char *dst, size_t cap, const char *src) {
+-  size_t i = 0;
+-
+-  while (i + 1 < cap && src[i] != '\0') {
+-    dst[i] = src[i];
+-    ++i;
+-  }
+-  if (cap != 0) {
+-    dst[i] = '\0';
+-  }
+-}
+-
+-static void fat_set_error(int rc) {
+-  g_fat_info.mounted = 0;
+-  g_fat_info.required_layout_ok = 0;
+-  g_fat_info.can_read_files = 0;
+-  g_fat_info.last_error = rc;
+-}
+-
+-static uint32_t fat_cluster_to_lba(uint32_t cluster) {
+-  return g_fat_info.data_begin_lba +
+-         (cluster - 2U) * g_fat_info.sectors_per_cluster;
+-}
+-
+-static int fat_read_lba(uint32_t lba, void *buffer) {
+-  return blk_read_sector((uint64_t)lba, buffer);
+-}
+-
+-static int fat_read_cluster(uint32_t cluster, uint8_t *buffer) {
+-  uint32_t i;
+-
+-  if (cluster < 2U || cluster >= g_fat_info.cluster_count + 2U) {
+-    return MYV_ERANGE;
+-  }
+-  for (i = 0; i < g_fat_info.sectors_per_cluster; ++i) {
+-    int rc = fat_read_lba(fat_cluster_to_lba(cluster) + i,
+-                          buffer + (size_t)i * g_fat_info.bytes_per_sector);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-  }
+-  return MYV_EOK;
+-}
+-
+-static uint32_t fat_next_cluster(uint32_t cluster, int *out_rc) {
+-  uint32_t fat_offset = cluster * 4U;
+-  uint32_t fat_sector = g_fat_info.fat_begin_lba + fat_offset / g_fat_info.bytes_per_sector;
+-  uint32_t entry_offset = fat_offset % g_fat_info.bytes_per_sector;
+-  uint32_t next;
+-  int rc = fat_read_lba(fat_sector, g_fat_sector);
+-
+-  if (rc != MYV_EOK) {
+-    *out_rc = rc;
+-    return FAT_INVALID_CLUSTER;
+-  }
+-  next = rd32(&g_fat_sector[entry_offset]) & 0x0fffffffUL;
+-  *out_rc = MYV_EOK;
+-  return next;
+-}
+-
+-static void fat_format_short_name(const uint8_t *entry, char *out) {
+-  size_t pos = 0;
+-  int i;
+-
+-  for (i = 0; i < 8; ++i) {
+-    uint8_t ch = entry[i];
+-    if (ch == ' ') {
+-      break;
+-    }
+-    out[pos++] = (char)ascii_upper((int)ch);
+-  }
+-  if (entry[8] != ' ') {
+-    out[pos++] = '.';
+-    for (i = 8; i < 11; ++i) {
+-      uint8_t ch = entry[i];
+-      if (ch == ' ') {
+-        break;
+-      }
+-      out[pos++] = (char)ascii_upper((int)ch);
+-    }
+-  }
+-  out[pos] = '\0';
+-}
+-
+-static int fat_parse_dirent(const uint8_t *entry, struct fat_dirent_view *out) {
+-  uint8_t first = entry[0];
+-  uint8_t attr = entry[11];
+-
+-  if (first == 0x00U) {
+-    return 0;
+-  }
+-  if (first == 0xe5U || attr == FAT_ATTR_LONG_NAME) {
+-    return -1;
+-  }
+-
+-  fat_format_short_name(entry, out->name);
+-  out->attr = attr;
+-  out->first_cluster = ((uint32_t)rd16(&entry[20]) << 16) | (uint32_t)rd16(&entry[26]);
+-  out->size = rd32(&entry[28]);
+-  return 1;
+-}
+-
+-static int fat_name_equals(const char *path_part, const char *entry_name) {
+-  size_t i = 0;
+-
+-  while (path_part[i] != '\0' && entry_name[i] != '\0') {
+-    if (ascii_upper((int)path_part[i]) != ascii_upper((int)entry_name[i])) {
+-      return 0;
+-    }
+-    ++i;
+-  }
+-  return path_part[i] == '\0' && entry_name[i] == '\0';
+-}
+-
+-static const char *fat_next_component(const char *path, char *component, size_t cap) {
+-  size_t len = 0;
+-
+-  while (*path == '/') {
+-    ++path;
+-  }
+-  if (*path == '\0') {
+-    component[0] = '\0';
+-    return path;
+-  }
+-  while (*path != '\0' && *path != '/') {
+-    if (len + 1 >= cap) {
+-      return 0;
+-    }
+-    component[len++] = *path++;
+-  }
+-  component[len] = '\0';
+-  while (*path == '/') {
+-    ++path;
+-  }
+-  return path;
+-}
+-
+-static int fat_lookup_in_directory(uint32_t dir_cluster, const char *name, struct fat_dirent_view *out) {
+-  uint32_t current = dir_cluster;
+-  int rc = MYV_EOK;
+-
+-  while (current >= 2U && current < FAT_CLUSTER_END) {
+-    size_t offset;
+-    rc = fat_read_cluster(current, g_fat_cluster);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
+-      int parsed = fat_parse_dirent(&g_fat_cluster[offset], out);
+-      if (parsed == 0) {
+-        return MYV_ENODEV;
+-      }
+-      if (parsed < 0) {
+-        continue;
+-      }
+-      if (fat_name_equals(name, out->name)) {
+-        return MYV_EOK;
+-      }
+-    }
+-    current = fat_next_cluster(current, &rc);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-  }
+-  return MYV_ENODEV;
+-}
+-
+-static int fat_resolve_path(const char *path, struct fat_dirent_view *out) {
+-  const char *cursor = path;
+-  uint32_t dir_cluster = g_fat_info.root_cluster;
+-  char component[16];
+-  struct fat_dirent_view current;
+-
+-  if (path == 0 || path[0] != '/') {
+-    return MYV_EINVAL;
+-  }
+-  cursor = fat_next_component(cursor, component, sizeof(component));
+-  if (cursor == 0) {
+-    return MYV_EINVAL;
+-  }
+-  if (component[0] == '\0') {
+-    memset(&current, 0, sizeof(current));
+-    current.name[0] = '/';
+-    current.name[1] = '\0';
+-    current.attr = FAT_ATTR_DIRECTORY;
+-    current.first_cluster = g_fat_info.root_cluster;
+-    *out = current;
+-    return MYV_EOK;
+-  }
+-
+-  for (;;) {
+-    int rc = fat_lookup_in_directory(dir_cluster, component, &current);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-    if (*cursor == '\0') {
+-      *out = current;
+-      return MYV_EOK;
+-    }
+-    if ((current.attr & FAT_ATTR_DIRECTORY) == 0 || current.first_cluster < 2U) {
+-      return MYV_ESTATE;
+-    }
+-    dir_cluster = current.first_cluster;
+-    cursor = fat_next_component(cursor, component, sizeof(component));
+-    if (cursor == 0) {
+-      return MYV_EINVAL;
+-    }
+-  }
+-}
+-
+-static int fat_read_file(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
+-  struct fat_dirent_view file;
+-  uint32_t current;
+-  uint32_t copied = 0;
+-  int rc;
+-
+-  rc = fat_resolve_path(path, &file);
+-  if (rc != MYV_EOK) {
+-    return rc;
++static int ascii_lower(int ch) {
++  if (ch >= 'A' && ch <= 'Z') {
++    return ch - 'A' + 'a';
+   }
+-  if ((file.attr & FAT_ATTR_DIRECTORY) != 0) {
+-    return MYV_ESTATE;
+-  }
+-  if (file.size + 1U > capacity) {
+-    return MYV_ERANGE;
+-  }
+-
+-  current = file.first_cluster;
+-  while (copied < file.size && current >= 2U && current < FAT_CLUSTER_END) {
+-    uint32_t remaining = file.size - copied;
+-    uint32_t chunk = g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster;
+-
+-    if (chunk > remaining) {
+-      chunk = remaining;
+-    }
+-    rc = fat_read_cluster(current, g_fat_cluster);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-    memcpy(buffer + copied, g_fat_cluster, chunk);
+-    copied += chunk;
+-    current = fat_next_cluster(current, &rc);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-  }
+-
+-  buffer[copied] = '\0';
+-  *out_size = copied;
+-  return MYV_EOK;
+-}
+-
+-static int fat_count_directory_entries(uint32_t dir_cluster, uint32_t *out_count) {
+-  uint32_t current = dir_cluster;
+-  uint32_t count = 0;
+-  int rc = MYV_EOK;
+-
+-  while (current >= 2U && current < FAT_CLUSTER_END) {
+-    size_t offset;
+-    rc = fat_read_cluster(current, g_fat_cluster);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
+-      struct fat_dirent_view view;
+-      int parsed = fat_parse_dirent(&g_fat_cluster[offset], &view);
+-      if (parsed == 0) {
+-        *out_count = count;
+-        return MYV_EOK;
+-      }
+-      if (parsed < 0) {
+-        continue;
+-      }
+-      ++count;
+-    }
+-    current = fat_next_cluster(current, &rc);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-  }
+-  *out_count = count;
+-  return MYV_EOK;
+-}
+-
+-static int fat_check_required_layout(void) {
+-  static const char *required[] = {"/bin", "/etc", "/tmp"};
+-  size_t i;
+-
+-  for (i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
+-    struct fat_dirent_view view;
+-    int rc = fat_resolve_path(required[i], &view);
+-    if (rc != MYV_EOK) {
+-      return rc;
+-    }
+-    if ((view.attr & FAT_ATTR_DIRECTORY) == 0) {
+-      return MYV_ESTATE;
+-    }
+-  }
+-  return MYV_EOK;
+-}
+-
+-void fat_init(void) {
+-  uint8_t bpb[FAT_SECTOR_SIZE];
+-  uint32_t total_sectors;
+-  uint32_t fat_size_sectors;
+-  uint32_t data_sectors;
+-  uint32_t cluster_count;
+-  uint16_t signature;
+-  uint32_t sample_size = 0;
+-  int rc;
+-
+-  memset(&g_fat_info, 0, sizeof(g_fat_info));
+-  copy_cstr(g_fat_info.sample_path, sizeof(g_fat_info.sample_path), "/etc/motd.txt");
+-
+-  if (!blk_get_info()->initialized) {
+-    fat_set_error(MYV_ESTATE);
+-    return;
+-  }
+-  rc = fat_read_lba(0, bpb);
+-  if (rc != MYV_EOK) {
+-    fat_set_error(rc);
+-    return;
+-  }
+-
+-  signature = rd16(&bpb[510]);
+-  if (signature != 0xaa55U) {
+-    fat_set_error(MYV_ENODEV);
+-    return;
+-  }
+-
+-  g_fat_info.bytes_per_sector = rd16(&bpb[11]);
+-  g_fat_info.sectors_per_cluster = bpb[13];
+-  g_fat_info.reserved_sectors = rd16(&bpb[14]);
+-  g_fat_info.fat_count = bpb[16];
+-  total_sectors = rd16(&bpb[19]);
+-  if (total_sectors == 0U) {
+-    total_sectors = rd32(&bpb[32]);
+-  }
+-  fat_size_sectors = rd16(&bpb[22]);
+-  if (fat_size_sectors == 0U) {
+-    fat_size_sectors = rd32(&bpb[36]);
+-  }
+-  g_fat_info.fat_size_sectors = fat_size_sectors;
+-  g_fat_info.total_sectors = total_sectors;
+-  g_fat_info.root_cluster = rd32(&bpb[44]);
+-  memcpy(g_fat_info.volume_label, &bpb[71], 11);
+-  g_fat_info.volume_label[11] = '\0';
+-
+-  if (g_fat_info.bytes_per_sector != FAT_SECTOR_SIZE ||
+-      g_fat_info.sectors_per_cluster == 0U ||
+-      g_fat_info.fat_count == 0U ||
+-      g_fat_info.root_cluster < 2U ||
+-      g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster > sizeof(g_fat_cluster)) {
+-    fat_set_error(MYV_EINVAL);
+-    return;
+-  }
+-
+-  g_fat_info.fat_begin_lba = g_fat_info.reserved_sectors;
+-  g_fat_info.data_begin_lba = g_fat_info.reserved_sectors +
+-                              g_fat_info.fat_count * g_fat_info.fat_size_sectors;
+-  data_sectors = g_fat_info.total_sectors - g_fat_info.data_begin_lba;
+-  cluster_count = data_sectors / g_fat_info.sectors_per_cluster;
+-  g_fat_info.cluster_count = cluster_count;
+-
+-  if (cluster_count < 65525U) {
+-    fat_set_error(MYV_EINVAL);
+-    return;
+-  }
+-
+-  rc = fat_count_directory_entries(g_fat_info.root_cluster, &g_fat_info.root_entries);
+-  if (rc != MYV_EOK) {
+-    fat_set_error(rc);
+-    return;
+-  }
+-
+-  rc = fat_check_required_layout();
+-  if (rc != MYV_EOK) {
+-    fat_set_error(rc);
+-    return;
+-  }
+-  g_fat_info.required_layout_ok = 1;
+-
+-  rc = fat_read_file("/etc/motd.txt", g_fat_info.sample_preview,
+-                     (uint32_t)sizeof(g_fat_info.sample_preview), &sample_size);
+-  if (rc == MYV_EOK) {
+-    g_fat_info.sample_file_size = sample_size;
+-    g_fat_info.can_read_files = 1;
+-  } else {
+-    g_fat_info.sample_preview[0] = '\0';
+-    g_fat_info.sample_file_size = 0;
+-    g_fat_info.can_read_files = 0;
+-  }
+-
+-  g_fat_info.mounted = 1;
+-  g_fat_info.last_error = MYV_EOK;
+-
+-  log_printf("fat init: mounted=%s label=%s root_cluster=%lu root_entries=%lu layout=%s sample_read=%s\n",
+-             g_fat_info.mounted ? "yes" : "no",
+-             g_fat_info.volume_label,
+-             (uint64_t)g_fat_info.root_cluster,
+-             (uint64_t)g_fat_info.root_entries,
+-             g_fat_info.required_layout_ok ? "ok" : "missing",
+-             g_fat_info.can_read_files ? "yes" : "no");
+-}
+-
+-void fat_print_info(void) {
+-  log_printf("fat32 status:\n");
+-  log_printf("  mounted=%s last_error=%lu (%s)\n",
+-             g_fat_info.mounted ? "yes" : "no",
+-             (uint64_t)g_fat_info.last_error,
+-             error_string(g_fat_info.last_error));
+-  log_printf("  volume label=%s bytes_per_sector=%lu sectors_per_cluster=%lu total_sectors=%lu\n",
+-             g_fat_info.volume_label,
+-             (uint64_t)g_fat_info.bytes_per_sector,
+-             (uint64_t)g_fat_info.sectors_per_cluster,
+-             (uint64_t)g_fat_info.total_sectors);
+-  log_printf("  reserved=%lu fats=%lu fat_size=%lu root_cluster=%lu data_begin_lba=%lu cluster_count=%lu\n",
+-             (uint64_t)g_fat_info.reserved_sectors,
+-             (uint64_t)g_fat_info.fat_count,
+-             (uint64_t)g_fat_info.fat_size_sectors,
+-             (uint64_t)g_fat_info.root_cluster,
+-             (uint64_t)g_fat_info.data_begin_lba,
+-             (uint64_t)g_fat_info.cluster_count);
+-  log_printf("  root summary: entries=%lu required_dirs(/bin,/etc,/tmp)=%s ordinary_file_read=%s\n",
+-             (uint64_t)g_fat_info.root_entries,
+-             g_fat_info.required_layout_ok ? "ok" : "missing",
+-             g_fat_info.can_read_files ? "ok" : "not-ready");
+-  log_printf("  layering: virtio-blk sector I/O -> FAT32 subset -> future VFS -> future user loader/syscalls\n");
+-  log_printf("  sample file: path=%s size=%lu preview=%s\n",
+-             g_fat_info.sample_path,
+-             (uint64_t)g_fat_info.sample_file_size,
+-             g_fat_info.can_read_files ? g_fat_info.sample_preview : "(unavailable)");
+-  log_printf("  implemented now: mount, BPB parse, root scan, required dir validation, regular file read (short 8.3 names)\n");
+-  log_printf("  deferred: write support, LFN, fragmented dirs beyond teaching subset, VFS integration, user-facing open/read API\n");
+-}
+-
+-const struct fat_info *fat_get_info(void) {
+-  return &g_fat_info;
++  return ch;
++}
++
++static void copy_cstr(char *dst, size_t cap, const char *src) {
++  size_t i = 0;
++
++  while (i + 1 < cap && src[i] != '\0') {
++    dst[i] = src[i];
++    ++i;
++  }
++  if (cap != 0) {
++    dst[i] = '\0';
++  }
++}
++
++static void fat_set_error(int rc) {
++  g_fat_info.mounted = 0;
++  g_fat_info.required_layout_ok = 0;
++  g_fat_info.can_read_files = 0;
++  g_fat_info.last_error = rc;
++}
++
++static uint32_t fat_cluster_to_lba(uint32_t cluster) {
++  return g_fat_info.data_begin_lba +
++         (cluster - 2U) * g_fat_info.sectors_per_cluster;
++}
++
++static int fat_read_lba(uint32_t lba, void *buffer) {
++  return blk_read_sector((uint64_t)lba, buffer);
++}
++
++static int fat_read_cluster(uint32_t cluster, uint8_t *buffer) {
++  uint32_t i;
++
++  if (cluster < 2U || cluster >= g_fat_info.cluster_count + 2U) {
++    return MYV_ERANGE;
++  }
++  for (i = 0; i < g_fat_info.sectors_per_cluster; ++i) {
++    int rc = fat_read_lba(fat_cluster_to_lba(cluster) + i,
++                          buffer + (size_t)i * g_fat_info.bytes_per_sector);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++  return MYV_EOK;
++}
++
++static uint32_t fat_next_cluster(uint32_t cluster, int *out_rc) {
++  uint32_t fat_offset = cluster * 4U;
++  uint32_t fat_sector = g_fat_info.fat_begin_lba + fat_offset / g_fat_info.bytes_per_sector;
++  uint32_t entry_offset = fat_offset % g_fat_info.bytes_per_sector;
++  uint32_t next;
++  int rc = fat_read_lba(fat_sector, g_fat_sector);
++
++  if (rc != MYV_EOK) {
++    *out_rc = rc;
++    return FAT_INVALID_CLUSTER;
++  }
++  next = rd32(&g_fat_sector[entry_offset]) & 0x0fffffffUL;
++  *out_rc = MYV_EOK;
++  return next;
++}
++
++static void fat_format_short_name(const uint8_t *entry, char *out) {
++  size_t pos = 0;
++  int i;
++
++  for (i = 0; i < 8; ++i) {
++    uint8_t ch = entry[i];
++    if (ch == ' ') {
++      break;
++    }
++    out[pos++] = (char)ascii_lower((int)ch);
++  }
++  if (entry[8] != ' ') {
++    out[pos++] = '.';
++    for (i = 8; i < 11; ++i) {
++      uint8_t ch = entry[i];
++      if (ch == ' ') {
++        break;
++      }
++      out[pos++] = (char)ascii_lower((int)ch);
++    }
++  }
++  out[pos] = '\0';
++}
++
++static int fat_parse_dirent(const uint8_t *entry, struct fat_dirent_view *out) {
++  uint8_t first = entry[0];
++  uint8_t attr = entry[11];
++
++  if (first == 0x00U) {
++    return 0;
++  }
++  if (first == 0xe5U || attr == FAT_ATTR_LONG_NAME) {
++    return -1;
++  }
++
++  fat_format_short_name(entry, out->name);
++  out->attr = attr;
++  out->first_cluster = ((uint32_t)rd16(&entry[20]) << 16) | (uint32_t)rd16(&entry[26]);
++  out->size = rd32(&entry[28]);
++  return 1;
++}
++
++static int fat_name_equals(const char *path_part, const char *entry_name) {
++  size_t i = 0;
++
++  while (path_part[i] != '\0' && entry_name[i] != '\0') {
++    if (ascii_upper((int)path_part[i]) != ascii_upper((int)entry_name[i])) {
++      return 0;
++    }
++    ++i;
++  }
++  return path_part[i] == '\0' && entry_name[i] == '\0';
++}
++
++static const char *fat_next_component(const char *path, char *component, size_t cap) {
++  size_t len = 0;
++
++  while (*path == '/') {
++    ++path;
++  }
++  if (*path == '\0') {
++    component[0] = '\0';
++    return path;
++  }
++  while (*path != '\0' && *path != '/') {
++    if (len + 1 >= cap) {
++      return 0;
++    }
++    component[len++] = *path++;
++  }
++  component[len] = '\0';
++  while (*path == '/') {
++    ++path;
++  }
++  return path;
++}
++
++static void fat_build_child_path(const char *dir_path, const char *name, char *out, size_t cap) {
++  size_t pos = 0;
++  size_t i = 0;
++
++  if (cap == 0) {
++    return;
++  }
++  if (strcmp(dir_path, "/") == 0) {
++    out[pos++] = '/';
++  } else {
++    while (dir_path[i] != '\0' && pos + 1 < cap) {
++      out[pos++] = dir_path[i++];
++    }
++    if (pos + 1 < cap) {
++      out[pos++] = '/';
++    }
++  }
++  i = 0;
++  while (name[i] != '\0' && pos + 1 < cap) {
++    out[pos++] = name[i++];
++  }
++  out[pos] = '\0';
++}
++
++static int fat_lookup_in_directory(uint32_t dir_cluster, const char *name, struct fat_dirent_view *out) {
++  uint32_t current = dir_cluster;
++  int rc = MYV_EOK;
++
++  while (current >= 2U && current < FAT_CLUSTER_END) {
++    size_t offset;
++    rc = fat_read_cluster(current, g_fat_cluster);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
++      int parsed = fat_parse_dirent(&g_fat_cluster[offset], out);
++      if (parsed == 0) {
++        return MYV_ENODEV;
++      }
++      if (parsed < 0) {
++        continue;
++      }
++      if (fat_name_equals(name, out->name)) {
++        return MYV_EOK;
++      }
++    }
++    current = fat_next_cluster(current, &rc);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++  return MYV_ENODEV;
++}
++
++static int fat_resolve_path_view(const char *path, struct fat_dirent_view *out) {
++  const char *cursor = path;
++  uint32_t dir_cluster = g_fat_info.root_cluster;
++  char component[16];
++  struct fat_dirent_view current;
++
++  if (path == 0 || path[0] != '/') {
++    return MYV_EINVAL;
++  }
++  cursor = fat_next_component(cursor, component, sizeof(component));
++  if (cursor == 0) {
++    return MYV_EINVAL;
++  }
++  if (component[0] == '\0') {
++    memset(&current, 0, sizeof(current));
++    current.name[0] = '/';
++    current.name[1] = '\0';
++    current.attr = FAT_ATTR_DIRECTORY;
++    current.first_cluster = g_fat_info.root_cluster;
++    *out = current;
++    return MYV_EOK;
++  }
++
++  for (;;) {
++    int rc = fat_lookup_in_directory(dir_cluster, component, &current);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    if (*cursor == '\0') {
++      *out = current;
++      return MYV_EOK;
++    }
++    if ((current.attr & FAT_ATTR_DIRECTORY) == 0 || current.first_cluster < 2U) {
++      return MYV_ESTATE;
++    }
++    dir_cluster = current.first_cluster;
++    cursor = fat_next_component(cursor, component, sizeof(component));
++    if (cursor == 0) {
++      return MYV_EINVAL;
++    }
++  }
++}
++
++static int fat_read_file_internal(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
++  struct fat_dirent_view file;
++  uint32_t current;
++  uint32_t copied = 0;
++  int rc;
++
++  rc = fat_resolve_path_view(path, &file);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  if ((file.attr & FAT_ATTR_DIRECTORY) != 0) {
++    return MYV_ESTATE;
++  }
++  if (file.size + 1U > capacity) {
++    return MYV_ERANGE;
++  }
++
++  current = file.first_cluster;
++  while (copied < file.size && current >= 2U && current < FAT_CLUSTER_END) {
++    uint32_t remaining = file.size - copied;
++    uint32_t chunk = g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster;
++
++    if (chunk > remaining) {
++      chunk = remaining;
++    }
++    rc = fat_read_cluster(current, g_fat_cluster);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    memcpy(buffer + copied, g_fat_cluster, chunk);
++    copied += chunk;
++    current = fat_next_cluster(current, &rc);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++
++  buffer[copied] = '\0';
++  *out_size = copied;
++  return MYV_EOK;
++}
++
++static int fat_count_directory_entries(uint32_t dir_cluster, uint32_t *out_count) {
++  uint32_t current = dir_cluster;
++  uint32_t count = 0;
++  int rc = MYV_EOK;
++
++  while (current >= 2U && current < FAT_CLUSTER_END) {
++    size_t offset;
++    rc = fat_read_cluster(current, g_fat_cluster);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
++      struct fat_dirent_view view;
++      int parsed = fat_parse_dirent(&g_fat_cluster[offset], &view);
++      if (parsed == 0) {
++        *out_count = count;
++        return MYV_EOK;
++      }
++      if (parsed < 0) {
++        continue;
++      }
++      ++count;
++    }
++    current = fat_next_cluster(current, &rc);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++  *out_count = count;
++  return MYV_EOK;
++}
++
++static int fat_check_required_layout(void) {
++  static const char *required[] = {"/bin", "/etc", "/tmp"};
++  size_t i;
++
++  for (i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
++    struct fat_dirent_view view;
++    int rc = fat_resolve_path_view(required[i], &view);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    if ((view.attr & FAT_ATTR_DIRECTORY) == 0) {
++      return MYV_ESTATE;
++    }
++  }
++  return MYV_EOK;
++}
++
++void fat_init(void) {
++  uint8_t bpb[FAT_SECTOR_SIZE];
++  uint32_t total_sectors;
++  uint32_t fat_size_sectors;
++  uint32_t data_sectors;
++  uint32_t cluster_count;
++  uint16_t signature;
++  uint32_t sample_size = 0;
++  int rc;
++
++  memset(&g_fat_info, 0, sizeof(g_fat_info));
++  copy_cstr(g_fat_info.sample_path, sizeof(g_fat_info.sample_path), "/etc/motd.txt");
++
++  if (!blk_get_info()->initialized) {
++    fat_set_error(MYV_ESTATE);
++    return;
++  }
++  rc = fat_read_lba(0, bpb);
++  if (rc != MYV_EOK) {
++    fat_set_error(rc);
++    return;
++  }
++
++  signature = rd16(&bpb[510]);
++  if (signature != 0xaa55U) {
++    fat_set_error(MYV_ENODEV);
++    return;
++  }
++
++  g_fat_info.bytes_per_sector = rd16(&bpb[11]);
++  g_fat_info.sectors_per_cluster = bpb[13];
++  g_fat_info.reserved_sectors = rd16(&bpb[14]);
++  g_fat_info.fat_count = bpb[16];
++  total_sectors = rd16(&bpb[19]);
++  if (total_sectors == 0U) {
++    total_sectors = rd32(&bpb[32]);
++  }
++  fat_size_sectors = rd16(&bpb[22]);
++  if (fat_size_sectors == 0U) {
++    fat_size_sectors = rd32(&bpb[36]);
++  }
++  g_fat_info.fat_size_sectors = fat_size_sectors;
++  g_fat_info.total_sectors = total_sectors;
++  g_fat_info.root_cluster = rd32(&bpb[44]);
++  memcpy(g_fat_info.volume_label, &bpb[71], 11);
++  g_fat_info.volume_label[11] = '\0';
++
++  if (g_fat_info.bytes_per_sector != FAT_SECTOR_SIZE ||
++      g_fat_info.sectors_per_cluster == 0U ||
++      g_fat_info.fat_count == 0U ||
++      g_fat_info.root_cluster < 2U ||
++      g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster > sizeof(g_fat_cluster)) {
++    fat_set_error(MYV_EINVAL);
++    return;
++  }
++
++  g_fat_info.fat_begin_lba = g_fat_info.reserved_sectors;
++  g_fat_info.data_begin_lba = g_fat_info.reserved_sectors +
++                              g_fat_info.fat_count * g_fat_info.fat_size_sectors;
++  data_sectors = g_fat_info.total_sectors - g_fat_info.data_begin_lba;
++  cluster_count = data_sectors / g_fat_info.sectors_per_cluster;
++  g_fat_info.cluster_count = cluster_count;
++
++  if (cluster_count < 65525U) {
++    fat_set_error(MYV_EINVAL);
++    return;
++  }
++
++  rc = fat_count_directory_entries(g_fat_info.root_cluster, &g_fat_info.root_entries);
++  if (rc != MYV_EOK) {
++    fat_set_error(rc);
++    return;
++  }
++
++  rc = fat_check_required_layout();
++  if (rc != MYV_EOK) {
++    fat_set_error(rc);
++    return;
++  }
++  g_fat_info.required_layout_ok = 1;
++
++  rc = fat_read_file_internal("/etc/motd.txt", g_fat_info.sample_preview,
++                              (uint32_t)sizeof(g_fat_info.sample_preview), &sample_size);
++  if (rc == MYV_EOK) {
++    g_fat_info.sample_file_size = sample_size;
++    g_fat_info.can_read_files = 1;
++  } else {
++    g_fat_info.sample_preview[0] = '\0';
++    g_fat_info.sample_file_size = 0;
++    g_fat_info.can_read_files = 0;
++  }
++
++  g_fat_info.mounted = 1;
++  g_fat_info.last_error = MYV_EOK;
++
++  log_printf("fat init: mounted=%s label=%s root_cluster=%lu root_entries=%lu layout=%s sample_read=%s\n",
++             g_fat_info.mounted ? "yes" : "no",
++             g_fat_info.volume_label,
++             (uint64_t)g_fat_info.root_cluster,
++             (uint64_t)g_fat_info.root_entries,
++             g_fat_info.required_layout_ok ? "ok" : "missing",
++             g_fat_info.can_read_files ? "yes" : "no");
++}
++
++void fat_print_info(void) {
++  log_printf("fat32 status:\n");
++  log_printf("  mounted=%s last_error=%lu (%s)\n",
++             g_fat_info.mounted ? "yes" : "no",
++             (uint64_t)g_fat_info.last_error,
++             error_string(g_fat_info.last_error));
++  log_printf("  volume label=%s bytes_per_sector=%lu sectors_per_cluster=%lu total_sectors=%lu\n",
++             g_fat_info.volume_label,
++             (uint64_t)g_fat_info.bytes_per_sector,
++             (uint64_t)g_fat_info.sectors_per_cluster,
++             (uint64_t)g_fat_info.total_sectors);
++  log_printf("  reserved=%lu fats=%lu fat_size=%lu root_cluster=%lu data_begin_lba=%lu cluster_count=%lu\n",
++             (uint64_t)g_fat_info.reserved_sectors,
++             (uint64_t)g_fat_info.fat_count,
++             (uint64_t)g_fat_info.fat_size_sectors,
++             (uint64_t)g_fat_info.root_cluster,
++             (uint64_t)g_fat_info.data_begin_lba,
++             (uint64_t)g_fat_info.cluster_count);
++  log_printf("  root summary: entries=%lu required_dirs(/bin,/etc,/tmp)=%s ordinary_file_read=%s\n",
++             (uint64_t)g_fat_info.root_entries,
++             g_fat_info.required_layout_ok ? "ok" : "missing",
++             g_fat_info.can_read_files ? "ok" : "not-ready");
++  log_printf("  layering: virtio-blk sector I/O -> FAT32 subset -> future VFS -> future user loader/syscalls\n");
++  log_printf("  sample file: path=%s size=%lu preview=%s\n",
++             g_fat_info.sample_path,
++             (uint64_t)g_fat_info.sample_file_size,
++             g_fat_info.can_read_files ? g_fat_info.sample_preview : "(unavailable)");
++  log_printf("  implemented now: mount, BPB parse, root scan, required dir validation, regular file read (short 8.3 names)\n");
++  log_printf("  deferred: write support, LFN, fragmented dirs beyond teaching subset, VFS integration, user-facing open/read API\n");
++}
++
++const struct fat_info *fat_get_info(void) {
++  return &g_fat_info;
++}
++
++int fat_lookup_path(const char *path, struct fat_node_info *out) {
++  struct fat_dirent_view view;
++  int rc;
++
++  if (out == 0) {
++    return MYV_EINVAL;
++  }
++  rc = fat_resolve_path_view(path, &view);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  memset(out, 0, sizeof(*out));
++  copy_cstr(out->name, sizeof(out->name), view.name);
++  copy_cstr(out->path, sizeof(out->path), path);
++  out->first_cluster = view.first_cluster;
++  out->size = view.size;
++  out->is_dir = (view.attr & FAT_ATTR_DIRECTORY) != 0;
++  return MYV_EOK;
++}
++
++int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count) {
++  struct fat_dirent_view dir;
++  uint32_t dir_cluster;
++  uint32_t current;
++  size_t count = 0;
++  int rc;
++
++  if (entries == 0 || out_count == 0 || cap == 0) {
++    return MYV_EINVAL;
++  }
++  rc = fat_resolve_path_view(path, &dir);
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  if ((dir.attr & FAT_ATTR_DIRECTORY) == 0) {
++    return MYV_ESTATE;
++  }
++  dir_cluster = strcmp(path, "/") == 0 ? g_fat_info.root_cluster : dir.first_cluster;
++  current = dir_cluster;
++
++  while (current >= 2U && current < FAT_CLUSTER_END) {
++    size_t offset;
++    rc = fat_read_cluster(current, g_fat_cluster);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++    for (offset = 0; offset < (size_t)g_fat_info.bytes_per_sector * g_fat_info.sectors_per_cluster; offset += 32U) {
++      struct fat_dirent_view view;
++      int parsed = fat_parse_dirent(&g_fat_cluster[offset], &view);
++      if (parsed == 0) {
++        *out_count = count;
++        return MYV_EOK;
++      }
++      if (parsed < 0 || strcmp(view.name, ".") == 0 || strcmp(view.name, "..") == 0) {
++        continue;
++      }
++      if (count >= cap) {
++        *out_count = count;
++        return MYV_ERANGE;
++      }
++      memset(&entries[count], 0, sizeof(entries[count]));
++      copy_cstr(entries[count].name, sizeof(entries[count].name), view.name);
++      fat_build_child_path(path, view.name, entries[count].path, sizeof(entries[count].path));
++      entries[count].first_cluster = view.first_cluster;
++      entries[count].size = view.size;
++      entries[count].is_dir = (view.attr & FAT_ATTR_DIRECTORY) != 0;
++      ++count;
++    }
++    current = fat_next_cluster(current, &rc);
++    if (rc != MYV_EOK) {
++      return rc;
++    }
++  }
++
++  *out_count = count;
++  return MYV_EOK;
++}
++
++int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
++  if (buffer == 0 || out_size == 0) {
++    return MYV_EINVAL;
++  }
++  return fat_read_file_internal(path, buffer, capacity, out_size);
+ }
++
+diff --git a/kernel/fs/vfs.c b/kernel/fs/vfs.c
+new file mode 100644
+index 0000000..853781b
+--- /dev/null
++++ b/kernel/fs/vfs.c
+@@ -0,0 +1,168 @@
++#include "vfs.h"
++
++#include "debug.h"
++#include "error.h"
++#include "fat32.h"
++#include "log.h"
++#include "string.h"
++
++#define VFS_TREE_CAP 8
++#define VFS_READ_PREVIEW_CAP 64
++
++static struct mount g_root_mount;
++
++static void copy_cstr(char *dst, size_t cap, const char *src) {
++  size_t i = 0;
++
++  while (i + 1 < cap && src[i] != '\0') {
++    dst[i] = src[i];
++    ++i;
++  }
++  if (cap != 0) {
++    dst[i] = '\0';
++  }
++}
++
++static const char *basename_from_path(const char *path) {
++  const char *name = path;
++
++  while (*path != '\0') {
++    if (*path == '/') {
++      name = path + 1;
++    }
++    ++path;
++  }
++  if (*name == '\0') {
++    return "/";
++  }
++  return name;
++}
++
++static void fat_node_to_vnode(const struct fat_node_info *node, struct vnode *out) {
++  memset(out, 0, sizeof(*out));
++  copy_cstr(out->path, sizeof(out->path), node->path);
++  copy_cstr(out->name, sizeof(out->name), basename_from_path(node->path));
++  out->fs_type = "fat32";
++  out->backend_id = node->first_cluster;
++  out->size = node->size;
++  out->type = node->is_dir ? VFS_NODE_DIR : VFS_NODE_FILE;
++}
++
++static int vfs_fat_lookup(const char *path, struct vnode *out) {
++  struct fat_node_info node;
++  int rc = fat_lookup_path(path, &node);
++
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  fat_node_to_vnode(&node, out);
++  return MYV_EOK;
++}
++
++static int vfs_fat_list(const char *path, struct vnode *entries, size_t cap, size_t *out_count) {
++  struct fat_node_info fat_entries[VFS_TREE_CAP];
++  size_t list_cap = cap > VFS_TREE_CAP ? VFS_TREE_CAP : cap;
++  size_t i;
++  int rc = fat_list_directory(path, fat_entries, list_cap, out_count);
++
++  if (rc != MYV_EOK) {
++    return rc;
++  }
++  for (i = 0; i < *out_count; ++i) {
++    fat_node_to_vnode(&fat_entries[i], &entries[i]);
++  }
++  return MYV_EOK;
++}
++
++static int vfs_fat_read(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size) {
++  return fat_read_file_path(path, buffer, capacity, out_size);
++}
++
++static const struct vfs_ops g_fat_vfs_ops = {
++    vfs_fat_lookup,
++    vfs_fat_list,
++    vfs_fat_read,
++};
++
++void vfs_init(void) {
++  memset(&g_root_mount, 0, sizeof(g_root_mount));
++  g_root_mount.mount_point = "/";
++  g_root_mount.fs_type = "fat32";
++  g_root_mount.device = "virtio-blk0";
++  g_root_mount.ops = &g_fat_vfs_ops;
++  g_root_mount.mounted = fat_get_info()->mounted;
++
++  if (g_root_mount.mounted) {
++    MYV_ASSERT(g_root_mount.ops->lookup("/", &g_root_mount.root) == MYV_EOK);
++  }
++
++  log_printf("vfs init: root mounted=%s mount_point=%s fs=%s device=%s\n",
++             g_root_mount.mounted ? "yes" : "no",
++             g_root_mount.mount_point,
++             g_root_mount.fs_type,
++             g_root_mount.device);
++}
++
++void vfs_print_mounts(void) {
++  log_printf("mount table:\n");
++  log_printf("  mount_point=%s fs=%s device=%s mounted=%s\n",
++             g_root_mount.mount_point,
++             g_root_mount.fs_type,
++             g_root_mount.device,
++             g_root_mount.mounted ? "yes" : "no");
++  log_printf("  root vnode: type=%s backend_cluster=%lu path=%s size=%lu\n",
++             g_root_mount.root.type == VFS_NODE_DIR ? "dir" : "file",
++             (uint64_t)g_root_mount.root.backend_id,
++             g_root_mount.root.path,
++             (uint64_t)g_root_mount.root.size);
++  log_printf("  vfs model: single mount tree for now, FAT32 is mounted at / and backs the real on-image layout directly\n");
++}
++
++void vfs_print_tree(void) {
++  struct vnode root_entries[VFS_TREE_CAP];
++  size_t root_count = 0;
++  size_t i;
++
++  log_printf("vfs tree:\n");
++  log_printf("/  [fs=%s mount=%s]\n", g_root_mount.fs_type, g_root_mount.mount_point);
++  if (!g_root_mount.mounted) {
++    log_printf("  (root filesystem is not mounted)\n");
++    return;
++  }
++  if (g_root_mount.ops->list("/", root_entries, VFS_TREE_CAP, &root_count) != MYV_EOK) {
++    log_printf("  (failed to enumerate root directory)\n");
++    return;
++  }
++
++  for (i = 0; i < root_count; ++i) {
++    struct vnode *node = &root_entries[i];
++    log_printf("  %s%s\n", node->path, node->type == VFS_NODE_DIR ? "/" : "");
++    if (node->type == VFS_NODE_DIR) {
++      struct vnode children[VFS_TREE_CAP];
++      size_t child_count = 0;
++      size_t j;
++
++      if (g_root_mount.ops->list(node->path, children, VFS_TREE_CAP, &child_count) != MYV_EOK) {
++        continue;
++      }
++      for (j = 0; j < child_count; ++j) {
++        log_printf("    %s%s", children[j].path, children[j].type == VFS_NODE_DIR ? "/" : "");
++        if (children[j].type == VFS_NODE_FILE) {
++          char preview[VFS_READ_PREVIEW_CAP];
++          uint32_t size = 0;
++          if (g_root_mount.ops->read(children[j].path, preview, sizeof(preview), &size) == MYV_EOK) {
++            log_printf(" size=%lu preview=%s", (uint64_t)size, preview);
++          } else {
++            log_printf(" size=%lu", (uint64_t)children[j].size);
++          }
++        }
++        log_printf("\n");
++      }
++    }
++  }
++  log_printf("  note: VFS root mirrors the real FAT32 image layout directly; no synthetic directories are inserted here\n");
++}
++
++const struct mount *vfs_root_mount(void) {
++  return &g_root_mount;
++}
+diff --git a/kernel/include/fat32.h b/kernel/include/fat32.h
+index 8b506da..4b983a6 100644
+--- a/kernel/include/fat32.h
++++ b/kernel/include/fat32.h
+@@ -25,8 +25,19 @@ struct fat_info {
+   char sample_preview[64];
+ };
+ 
++struct fat_node_info {
++  char name[13];
++  char path[32];
++  uint32_t first_cluster;
++  uint32_t size;
++  int is_dir;
++};
++
+ void fat_init(void);
+ void fat_print_info(void);
+ const struct fat_info *fat_get_info(void);
++int fat_lookup_path(const char *path, struct fat_node_info *out);
++int fat_list_directory(const char *path, struct fat_node_info *entries, size_t cap, size_t *out_count);
++int fat_read_file_path(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size);
+ 
+ #endif
+diff --git a/kernel/include/vfs.h b/kernel/include/vfs.h
+new file mode 100644
+index 0000000..de28ac0
+--- /dev/null
++++ b/kernel/include/vfs.h
+@@ -0,0 +1,43 @@
++#ifndef MYVIBEOS_VFS_H
++#define MYVIBEOS_VFS_H
++
++#include "types.h"
++
++#define VFS_NODE_DIR 1U
++#define VFS_NODE_FILE 2U
++
++struct vnode {
++  char path[32];
++  char name[16];
++  const char *fs_type;
++  uint32_t backend_id;
++  uint32_t size;
++  uint32_t type;
++};
++
++struct file {
++  struct vnode vnode;
++  uint32_t offset;
++};
++
++struct vfs_ops {
++  int (*lookup)(const char *path, struct vnode *out);
++  int (*list)(const char *path, struct vnode *entries, size_t cap, size_t *out_count);
++  int (*read)(const char *path, char *buffer, uint32_t capacity, uint32_t *out_size);
++};
++
++struct mount {
++  const char *mount_point;
++  const char *fs_type;
++  const char *device;
++  const struct vfs_ops *ops;
++  struct vnode root;
++  int mounted;
++};
++
++void vfs_init(void);
++void vfs_print_mounts(void);
++void vfs_print_tree(void);
++const struct mount *vfs_root_mount(void);
++
++#endif
+diff --git a/kernel/main.c b/kernel/main.c
+index 363a1e3..0334549 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -12,12 +12,13 @@
+ #include "proc.h"
+ #include "shell.h"
+ #include "trap.h"
++#include "vfs.h"
+ 
+ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage6.2 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage6.3 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
+ 
+@@ -28,6 +29,7 @@ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   heap_init();
+   blk_init();
+   fat_init();
++  vfs_init();
+   proc_init();
+   irq_init();
+   clock_init();
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index db921d3..d9b8395 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -13,6 +13,7 @@
+ #include "string.h"
+ #include "trap.h"
+ #include "uapp.h"
++#include "vfs.h"
+ 
+ #define SHELL_INPUT_CAPACITY 128
+ 
+@@ -43,6 +44,8 @@ static void cmd_ps(struct shell_context *ctx);
+ static void cmd_timerqueue(struct shell_context *ctx);
+ static void cmd_blkstat(struct shell_context *ctx);
+ static void cmd_fatinfo(struct shell_context *ctx);
++static void cmd_mounts(struct shell_context *ctx);
++static void cmd_tree(struct shell_context *ctx);
+ static void cmd_uappinfo(struct shell_context *ctx);
+ static void cmd_loadtest(struct shell_context *ctx);
+ 
+@@ -63,6 +66,8 @@ static const struct shell_command g_commands[] = {
+     {"timerqueue", "show current timer-wait queue entries and remaining wait time", cmd_timerqueue},
+     {"blkstat", "show virtio-blk init status, fixed 64 MiB disk, and storage layering summary", cmd_blkstat},
+     {"fatinfo", "show FAT32 BPB fields, root summary, required dirs, and mount status", cmd_fatinfo},
++    {"mounts", "show active VFS mount point, fs type, and root vnode summary", cmd_mounts},
++    {"tree", "show the root VFS tree and the preloaded image files/directories", cmd_tree},
+     {"uappinfo", "show the embedded default user ELF summary", cmd_uappinfo},
+     {"loadtest", "load the embedded pcdemo ELF, run fork+semaphore producer-consumer demo, and return", cmd_loadtest},
+ };
+@@ -167,6 +172,16 @@ static void cmd_fatinfo(struct shell_context *ctx) {
+   fat_print_info();
+ }
+ 
++static void cmd_mounts(struct shell_context *ctx) {
++  (void)ctx;
++  vfs_print_mounts();
++}
++
++static void cmd_tree(struct shell_context *ctx) {
++  (void)ctx;
++  vfs_print_tree();
++}
++
+ static void cmd_uappinfo(struct shell_context *ctx) {
+   (void)ctx;
+   uapp_print_info();
+-- 
+2.34.1
+

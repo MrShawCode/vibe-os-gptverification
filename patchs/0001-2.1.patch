@@ -1,0 +1,528 @@
+From d64971efc7975999df628d0004ad55e22310888c Mon Sep 17 00:00:00 2001
+From: zhiyuan <zyshao@hust.edu.cn>
+Date: Tue, 7 Apr 2026 23:16:02 +0800
+Subject: [PATCH] 2.1
+
+---
+ Makefile                  |   7 +-
+ host-tools/verify_trap.sh |   7 ++
+ kernel/boot/trap_entry.S  | 129 ++++++++++++++++++++++++++++++++++++
+ kernel/hal/trap.c         | 136 ++++++++++++++++++++++++++++++++++++++
+ kernel/include/csr.h      |  44 ++++++++++++
+ kernel/include/trap.h     |  21 ++++++
+ kernel/main.c             |   6 +-
+ kernel/shell/shell.c      |  44 +++++++++---
+ 8 files changed, 380 insertions(+), 14 deletions(-)
+ create mode 100644 host-tools/verify_trap.sh
+ create mode 100644 kernel/boot/trap_entry.S
+ create mode 100644 kernel/hal/trap.c
+ create mode 100644 kernel/include/csr.h
+ create mode 100644 kernel/include/trap.h
+
+diff --git a/Makefile b/Makefile
+index a39f287..723595f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -21,11 +21,13 @@ C_SRCS := \
+ 	kernel/hal/log.c \
+ 	kernel/hal/panic.c \
+ 	kernel/hal/sbi.c \
++	kernel/hal/trap.c \
+ 	kernel/shell/shell.c \
+ 	kernel/utils/string.c
+ 
+ ASM_SRCS := \
+-	kernel/boot/start.S
++	kernel/boot/start.S \
++	kernel/boot/trap_entry.S
+ 
+ OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
+ 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS))
+@@ -57,5 +59,4 @@ cscope:
+ 	@./host-tools/gen_tags.sh
+ 
+ clean:
+-	rm -rf $(BUILD_DIR) cscope.out cscope.in.out cscope.po.out cscope.files tags
+-
++	rm -rf $(BUILD_DIR) cscope.out cscope.in.out cscope.po.out cscope.files tags
+\ No newline at end of file
+diff --git a/host-tools/verify_trap.sh b/host-tools/verify_trap.sh
+new file mode 100644
+index 0000000..5eb3da4
+--- /dev/null
++++ b/host-tools/verify_trap.sh
+@@ -0,0 +1,7 @@
++#!/usr/bin/env bash
++set -eu
++cd /mnt/d/SynologyDrive/CURRENT/AI-vibe-os/codes/gpt-verif-git
++(sleep 1; printf 'trapinfo
++exptest
++halt
++') | timeout 12s make run
+\ No newline at end of file
+diff --git a/kernel/boot/trap_entry.S b/kernel/boot/trap_entry.S
+new file mode 100644
+index 0000000..3be55ef
+--- /dev/null
++++ b/kernel/boot/trap_entry.S
+@@ -0,0 +1,129 @@
++    .equ TF_RA,       8
++    .equ TF_SP,      16
++    .equ TF_GP,      24
++    .equ TF_TP,      32
++    .equ TF_T0,      40
++    .equ TF_T1,      48
++    .equ TF_T2,      56
++    .equ TF_S0,      64
++    .equ TF_S1,      72
++    .equ TF_A0,      80
++    .equ TF_A1,      88
++    .equ TF_A2,      96
++    .equ TF_A3,     104
++    .equ TF_A4,     112
++    .equ TF_A5,     120
++    .equ TF_A6,     128
++    .equ TF_A7,     136
++    .equ TF_S2,     144
++    .equ TF_S3,     152
++    .equ TF_S4,     160
++    .equ TF_S5,     168
++    .equ TF_S6,     176
++    .equ TF_S7,     184
++    .equ TF_S8,     192
++    .equ TF_S9,     200
++    .equ TF_S10,    208
++    .equ TF_S11,    216
++    .equ TF_T3,     224
++    .equ TF_T4,     232
++    .equ TF_T5,     240
++    .equ TF_T6,     248
++    .equ TF_SSTATUS, 256
++    .equ TF_SEPC,   264
++    .equ TF_SCAUSE, 272
++    .equ TF_STVAL,  280
++    .equ TF_SIZE,   288
++
++    .section .text
++    .globl trap_entry
++    .extern trap_dispatch
++
++trap_entry:
++    csrw sscratch, t0
++    addi sp, sp, -TF_SIZE
++
++    sd ra, TF_RA(sp)
++    addi t0, sp, TF_SIZE
++    sd t0, TF_SP(sp)
++    sd gp, TF_GP(sp)
++    sd tp, TF_TP(sp)
++    csrr t0, sscratch
++    sd t0, TF_T0(sp)
++    sd t1, TF_T1(sp)
++    sd t2, TF_T2(sp)
++    sd s0, TF_S0(sp)
++    sd s1, TF_S1(sp)
++    sd a0, TF_A0(sp)
++    sd a1, TF_A1(sp)
++    sd a2, TF_A2(sp)
++    sd a3, TF_A3(sp)
++    sd a4, TF_A4(sp)
++    sd a5, TF_A5(sp)
++    sd a6, TF_A6(sp)
++    sd a7, TF_A7(sp)
++    sd s2, TF_S2(sp)
++    sd s3, TF_S3(sp)
++    sd s4, TF_S4(sp)
++    sd s5, TF_S5(sp)
++    sd s6, TF_S6(sp)
++    sd s7, TF_S7(sp)
++    sd s8, TF_S8(sp)
++    sd s9, TF_S9(sp)
++    sd s10, TF_S10(sp)
++    sd s11, TF_S11(sp)
++    sd t3, TF_T3(sp)
++    sd t4, TF_T4(sp)
++    sd t5, TF_T5(sp)
++    sd t6, TF_T6(sp)
++
++    csrr t0, sstatus
++    sd t0, TF_SSTATUS(sp)
++    csrr t0, sepc
++    sd t0, TF_SEPC(sp)
++    csrr t0, scause
++    sd t0, TF_SCAUSE(sp)
++    csrr t0, stval
++    sd t0, TF_STVAL(sp)
++
++    mv a0, sp
++    call trap_dispatch
++
++    ld t0, TF_SSTATUS(sp)
++    csrw sstatus, t0
++    ld t0, TF_SEPC(sp)
++    csrw sepc, t0
++
++    ld ra, TF_RA(sp)
++    ld gp, TF_GP(sp)
++    ld tp, TF_TP(sp)
++    ld t0, TF_T0(sp)
++    ld t1, TF_T1(sp)
++    ld t2, TF_T2(sp)
++    ld s0, TF_S0(sp)
++    ld s1, TF_S1(sp)
++    ld a0, TF_A0(sp)
++    ld a1, TF_A1(sp)
++    ld a2, TF_A2(sp)
++    ld a3, TF_A3(sp)
++    ld a4, TF_A4(sp)
++    ld a5, TF_A5(sp)
++    ld a6, TF_A6(sp)
++    ld a7, TF_A7(sp)
++    ld s2, TF_S2(sp)
++    ld s3, TF_S3(sp)
++    ld s4, TF_S4(sp)
++    ld s5, TF_S5(sp)
++    ld s6, TF_S6(sp)
++    ld s7, TF_S7(sp)
++    ld s8, TF_S8(sp)
++    ld s9, TF_S9(sp)
++    ld s10, TF_S10(sp)
++    ld s11, TF_S11(sp)
++    ld t3, TF_T3(sp)
++    ld t4, TF_T4(sp)
++    ld t5, TF_T5(sp)
++    ld t6, TF_T6(sp)
++
++    addi sp, sp, TF_SIZE
++    sret
+\ No newline at end of file
+diff --git a/kernel/hal/trap.c b/kernel/hal/trap.c
+new file mode 100644
+index 0000000..5744c09
+--- /dev/null
++++ b/kernel/hal/trap.c
+@@ -0,0 +1,136 @@
++#include "csr.h"
++#include "log.h"
++#include "trap.h"
++
++extern void trap_entry(void);
++
++#define SCAUSE_INTERRUPT_BIT (1UL << 63)
++#define SCAUSE_CODE_MASK (~SCAUSE_INTERRUPT_BIT)
++#define SCAUSE_ILLEGAL_INSTRUCTION 2UL
++#define SCAUSE_SUPERVISOR_TIMER 5UL
++#define SCAUSE_SUPERVISOR_EXTERNAL 9UL
++
++static struct trap_frame g_last_trap;
++static int g_have_last_trap;
++static int g_exception_test_armed;
++
++static void trap_copy_frame(struct trap_frame *dst, const struct trap_frame *src) {
++  size_t i;
++
++  for (i = 0; i < 32; ++i) {
++    dst->gpr[i] = src->gpr[i];
++  }
++  dst->sstatus = src->sstatus;
++  dst->sepc = src->sepc;
++  dst->scause = src->scause;
++  dst->stval = src->stval;
++}
++
++static const char *trap_exception_name(uint64_t code) {
++  switch (code) {
++    case 2:
++      return "illegal instruction";
++    case 3:
++      return "breakpoint";
++    case 8:
++      return "environment call from U-mode";
++    case 9:
++      return "environment call from S-mode";
++    case 12:
++      return "instruction page fault";
++    case 13:
++      return "load page fault";
++    case 15:
++      return "store page fault";
++    default:
++      return "other synchronous exception";
++  }
++}
++
++static const char *trap_interrupt_name(uint64_t code) {
++  switch (code) {
++    case SCAUSE_SUPERVISOR_TIMER:
++      return "supervisor timer interrupt";
++    case SCAUSE_SUPERVISOR_EXTERNAL:
++      return "supervisor external interrupt";
++    default:
++      return "other supervisor interrupt";
++  }
++}
++
++void trap_init(void) {
++  csr_write_sscratch(0);
++  csr_write_stvec((uint64_t)trap_entry);
++  log_printf("trap init: stvec=0x%lx mode=direct\n", csr_read_stvec() & ~0x3UL);
++}
++
++void trap_dispatch(struct trap_frame *frame) {
++  uint64_t scause = frame->scause;
++  uint64_t code = scause & SCAUSE_CODE_MASK;
++  int is_interrupt = (scause & SCAUSE_INTERRUPT_BIT) != 0;
++
++  trap_copy_frame(&g_last_trap, frame);
++  g_have_last_trap = 1;
++
++  if (is_interrupt) {
++    log_printf("trap interrupt: %s (code=%lu)\n", trap_interrupt_name(code), code);
++    log_printf("  sepc=0x%lx stval=0x%lx sstatus=0x%lx scause=0x%lx\n",
++               frame->sepc, frame->stval, frame->sstatus, frame->scause);
++    return;
++  }
++
++  log_printf("trap exception: %s (code=%lu)\n", trap_exception_name(code), code);
++  log_printf("  sepc=0x%lx stval=0x%lx sstatus=0x%lx scause=0x%lx\n",
++             frame->sepc, frame->stval, frame->sstatus, frame->scause);
++
++  if (g_exception_test_armed && code == SCAUSE_ILLEGAL_INSTRUCTION) {
++    g_exception_test_armed = 0;
++    frame->sepc += 4;
++    return;
++  }
++
++  log_printf("trap note: unhandled synchronous exception left in reporting-only mode\n");
++  for (;;) {
++    __asm__ volatile("wfi");
++  }
++}
++
++void trap_print_info(void) {
++  uint64_t stvec = csr_read_stvec();
++
++  log_printf("trap configuration:\n");
++  log_printf("  stvec base=0x%lx mode=%s\n", stvec & ~0x3UL,
++             (stvec & 0x3UL) == 0 ? "direct" : "non-direct");
++  log_printf("  trap frame size=%lu bytes\n", (uint64_t)sizeof(struct trap_frame));
++  log_printf("  saved CSRs: sstatus sepc scause stval\n");
++  log_printf("supported synchronous exceptions:\n");
++  log_printf("  illegal instruction, breakpoint, env call, page faults\n");
++  log_printf("supported interrupt classes:\n");
++  log_printf("  supervisor timer interrupt, supervisor external interrupt\n");
++  log_printf("current stage boundary:\n");
++  log_printf("  OpenSBI handles M-mode; S-mode kernel owns trap entry and reporting\n");
++}
++
++void trap_print_last(void) {
++  if (!g_have_last_trap) {
++    log_printf("trap last: no trap recorded yet\n");
++    return;
++  }
++
++  log_printf("last trap snapshot:\n");
++  log_printf("  scause=0x%lx\n", g_last_trap.scause);
++  log_printf("  sepc=0x%lx\n", g_last_trap.sepc);
++  log_printf("  stval=0x%lx\n", g_last_trap.stval);
++  log_printf("  sstatus=0x%lx\n", g_last_trap.sstatus);
++}
++
++int trap_run_exception_test(void) {
++  g_have_last_trap = 0;
++  g_exception_test_armed = 1;
++  __asm__ volatile(".word 0" ::: "memory");
++  return g_have_last_trap;
++}
++
++const struct trap_frame *trap_last_frame(void) {
++  return g_have_last_trap ? &g_last_trap : 0;
++}
+\ No newline at end of file
+diff --git a/kernel/include/csr.h b/kernel/include/csr.h
+new file mode 100644
+index 0000000..94df885
+--- /dev/null
++++ b/kernel/include/csr.h
+@@ -0,0 +1,44 @@
++#ifndef MYVIBEOS_CSR_H
++#define MYVIBEOS_CSR_H
++
++#include "types.h"
++
++static inline uint64_t csr_read_sstatus(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, sstatus" : "=r"(value));
++  return value;
++}
++
++static inline uint64_t csr_read_sepc(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, sepc" : "=r"(value));
++  return value;
++}
++
++static inline uint64_t csr_read_scause(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, scause" : "=r"(value));
++  return value;
++}
++
++static inline uint64_t csr_read_stval(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, stval" : "=r"(value));
++  return value;
++}
++
++static inline uint64_t csr_read_stvec(void) {
++  uint64_t value;
++  __asm__ volatile("csrr %0, stvec" : "=r"(value));
++  return value;
++}
++
++static inline void csr_write_stvec(uint64_t value) {
++  __asm__ volatile("csrw stvec, %0" :: "r"(value));
++}
++
++static inline void csr_write_sscratch(uint64_t value) {
++  __asm__ volatile("csrw sscratch, %0" :: "r"(value));
++}
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/include/trap.h b/kernel/include/trap.h
+new file mode 100644
+index 0000000..225adc6
+--- /dev/null
++++ b/kernel/include/trap.h
+@@ -0,0 +1,21 @@
++#ifndef MYVIBEOS_TRAP_H
++#define MYVIBEOS_TRAP_H
++
++#include "types.h"
++
++struct trap_frame {
++  uint64_t gpr[32];
++  uint64_t sstatus;
++  uint64_t sepc;
++  uint64_t scause;
++  uint64_t stval;
++};
++
++void trap_init(void);
++void trap_dispatch(struct trap_frame *frame);
++void trap_print_info(void);
++void trap_print_last(void);
++int trap_run_exception_test(void);
++const struct trap_frame *trap_last_frame(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/main.c b/kernel/main.c
+index a52436c..8b4ff97 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -2,15 +2,17 @@
+ #include "console.h"
+ #include "log.h"
+ #include "shell.h"
++#include "trap.h"
+ 
+ void kernel_main(uint64_t hartid, uint64_t fdt_addr) {
+   console_init();
+   log_init();
+ 
+-  log_printf("MyVibeOS stage1 booting via OpenSBI console\n");
++  log_printf("MyVibeOS stage2.1 booting via OpenSBI console\n");
+   log_printf("boot summary: hartid=%lu fdt=0x%lx\n", hartid, fdt_addr);
+   log_printf("console path: SBI legacy console only (no UART/MMIO)\n");
++  trap_init();
+   log_printf("\n");
+ 
+   shell_run(hartid, fdt_addr);
+-}
++}
+\ No newline at end of file
+diff --git a/kernel/shell/shell.c b/kernel/shell/shell.c
+index 938524d..369bd60 100644
+--- a/kernel/shell/shell.c
++++ b/kernel/shell/shell.c
+@@ -3,6 +3,7 @@
+ #include "sbi.h"
+ #include "shell.h"
+ #include "string.h"
++#include "trap.h"
+ 
+ #define SHELL_INPUT_CAPACITY 128
+ 
+@@ -17,15 +18,31 @@ struct shell_command {
+   void (*handler)(struct shell_context *ctx);
+ };
+ 
++static void cmd_help(struct shell_context *ctx);
++static void cmd_dmesg(struct shell_context *ctx);
++static void cmd_halt(struct shell_context *ctx);
++static void cmd_trapinfo(struct shell_context *ctx);
++static void cmd_exptest(struct shell_context *ctx);
++
++static const struct shell_command g_commands[] = {
++    {"help", "show available kernel shell commands", cmd_help},
++    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
++    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
++    {"trapinfo", "show trap support and trap entry configuration", cmd_trapinfo},
++    {"exptest", "trigger a controlled exception and print trap registers", cmd_exptest},
++};
++
+ static void shell_prompt(void) {
+   console_write("MyVibeOS> ");
+ }
+ 
+ static void cmd_help(struct shell_context *ctx) {
++  size_t i;
+   (void)ctx;
+-  console_write("help  - show available kernel shell commands\n");
+-  console_write("dmesg - show buffered boot/runtime log output\n");
+-  console_write("halt  - request shutdown through OpenSBI system reset\n");
++
++  for (i = 0; i < sizeof(g_commands) / sizeof(g_commands[0]); ++i) {
++    log_printf("%s - %s\n", g_commands[i].name, g_commands[i].help);
++  }
+ }
+ 
+ static void cmd_dmesg(struct shell_context *ctx) {
+@@ -46,11 +63,20 @@ static void cmd_halt(struct shell_context *ctx) {
+   sbi_shutdown();
+ }
+ 
+-static const struct shell_command g_commands[] = {
+-    {"help", "show available kernel shell commands", cmd_help},
+-    {"dmesg", "show buffered boot/runtime log output", cmd_dmesg},
+-    {"halt", "request shutdown through OpenSBI system reset", cmd_halt},
+-};
++static void cmd_trapinfo(struct shell_context *ctx) {
++  (void)ctx;
++  trap_print_info();
++}
++
++static void cmd_exptest(struct shell_context *ctx) {
++  (void)ctx;
++  log_printf("exptest: triggering a controlled illegal instruction trap\n");
++  if (trap_run_exception_test()) {
++    trap_print_last();
++  } else {
++    log_printf("exptest: no trap snapshot was recorded\n");
++  }
++}
+ 
+ static void execute_command(struct shell_context *ctx, const char *line) {
+   size_t i;
+@@ -108,4 +134,4 @@ void shell_run(uint64_t hartid, uint64_t fdt_addr) {
+       }
+     }
+   }
+-}
++}
+\ No newline at end of file
+-- 
+2.34.1
+
