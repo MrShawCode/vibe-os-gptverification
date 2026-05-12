@@ -7,6 +7,8 @@ The OS is developed by using GPT-5.4, the prompts used on building this OS
 can be found in prompts/. The prompts are written in Chinese, you can translate
 them into any language at ease by using AI.
 
+About Token consumption: 4~5 5-hour token quota using codex.
+
 Stage 1 goals:
 - boot a minimal S-mode kernel through OpenSBI
 - route console input/output, shell I/O, logs, and panic output through SBI
